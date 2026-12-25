@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 
 from groundwire.cache import TTLCache
 from groundwire.config import settings
+from groundwire.local_search import LocalSearchProvider
 from groundwire.providers.brave import BraveProvider
 from groundwire.providers.demo import DemoProvider
 from groundwire.providers.exa import ExaProvider
@@ -21,8 +22,9 @@ logger = logging.getLogger("groundwire")
 def build_service():
     provider_name = settings.groundwire_provider.casefold().strip()
     timeout = settings.groundwire_request_timeout
-
-    if provider_name == "demo":
+    if provider_name == "local":
+        provider = LocalSearchProvider(settings.groundwire_index_path)
+    elif provider_name == "demo":
         provider = DemoProvider()
     elif provider_name == "brave":
         provider = BraveProvider(settings.brave_api_key or "", timeout=timeout)
@@ -39,20 +41,18 @@ def build_service():
     else:
         raise RuntimeError(
             f"Unknown GROUNDWIRE_PROVIDER '{provider_name}'. "
-            "Choose demo, brave, exa, google, or tavily."
+            "Choose local, demo, brave, exa, google, or tavily."
         )
-
-    cache = TTLCache(
-        settings.groundwire_cache_ttl,
-        settings.groundwire_cache_max_items,
+    return SearchService(
+        provider,
+        TTLCache(settings.groundwire_cache_ttl, settings.groundwire_cache_max_items),
     )
-    return SearchService(provider, cache)
 
 
 app = FastAPI(
     title="Groundwire",
-    description="Provider-neutral web search gateway for local LLM applications.",
-    version="0.2.0",
+    description="Independent web search engine with its own crawler, index, and ranking layer.",
+    version="0.3.0",
 )
 service = build_service()
 rate_limiter = SlidingWindowRateLimiter(settings.groundwire_rate_limit_per_minute)
@@ -60,7 +60,17 @@ rate_limiter = SlidingWindowRateLimiter(settings.groundwire_rate_limit_per_minut
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "provider": service.provider.name}
+    response = {"status": "ok", "provider": service.provider.name}
+    if hasattr(service.provider, "document_count"):
+        response["indexed_documents"] = service.provider.document_count
+    return response
+
+
+@app.get("/v1/index/stats")
+async def index_stats():
+    if not hasattr(service.provider, "stats"):
+        raise HTTPException(status_code=409, detail="The configured provider does not use the local index")
+    return service.provider.stats()
 
 
 @app.post("/v1/search", response_model=SearchResponse)
@@ -74,7 +84,6 @@ async def search(
         not x_api_key or not hmac.compare_digest(x_api_key, configured_key)
     ):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
-
     client_key = http_request.client.host if http_request.client else "unknown"
     allowed, retry_after = rate_limiter.allow(client_key)
     if not allowed:
@@ -83,16 +92,11 @@ async def search(
             content={"detail": "Rate limit exceeded"},
             headers={"Retry-After": str(retry_after)},
         )
-
     try:
         results, cached = await service.search(request.query, request.limit)
     except Exception as exc:
-        logger.error("Search provider %s failed (%s)", service.provider.name, type(exc).__name__)
-        raise HTTPException(
-            status_code=502,
-            detail="Search provider request failed",
-        ) from None
-
+        logger.error("Search engine %s failed (%s)", service.provider.name, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Search operation failed") from None
     citations = [
         Citation(
             id=f"[{result.rank}]",
