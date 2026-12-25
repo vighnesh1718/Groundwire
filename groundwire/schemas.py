@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from pydantic import BaseModel, Field, HttpUrl
 
 
@@ -12,10 +14,21 @@ class SearchResult(BaseModel):
     snippet: str = ""
     source: str = ""
     rank: int = Field(ge=1)
+    published_at: datetime | None = None
+    score: float | None = None
+
+
+class Citation(BaseModel):
+    id: str
+    title: str
+    url: HttpUrl
+    source: str = ""
+    published_at: datetime | None = None
 
 
 class SearchResponse(BaseModel):
     query: str
     results: list[SearchResult]
+    citations: list[Citation]
     provider: str
     cached: bool = False

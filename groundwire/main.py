@@ -1,32 +1,58 @@
-from fastapi import FastAPI, HTTPException
+import hmac
+import logging
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+
 from groundwire.cache import TTLCache
 from groundwire.config import settings
+from groundwire.providers.brave import BraveProvider
 from groundwire.providers.demo import DemoProvider
-from groundwire.schemas import SearchRequest, SearchResponse
+from groundwire.providers.google import GoogleProvider
+from groundwire.providers.tavily import TavilyProvider
+from groundwire.rate_limit import SlidingWindowRateLimiter
+from groundwire.schemas import Citation, SearchRequest, SearchResponse
 from groundwire.service import SearchService
 
-try:
-    from groundwire.providers.brave import BraveProvider
-except ImportError:  # pragma: no cover
-    BraveProvider = None
+logger = logging.getLogger("groundwire")
 
 
 def build_service():
-    provider_name = settings.groundwire_provider.casefold()
+    provider_name = settings.groundwire_provider.casefold().strip()
+    timeout = settings.groundwire_request_timeout
+
     if provider_name == "demo":
         provider = DemoProvider()
     elif provider_name == "brave":
-        if BraveProvider is None or not settings.brave_api_key:
-            raise RuntimeError("Brave provider selected but BRAVE_API_KEY is missing")
-        provider = BraveProvider(settings.brave_api_key)
+        provider = BraveProvider(settings.brave_api_key or "", timeout=timeout)
+    elif provider_name == "google":
+        provider = GoogleProvider(
+            settings.google_api_key or "",
+            settings.google_cse_id or "",
+            timeout=timeout,
+        )
+    elif provider_name == "tavily":
+        provider = TavilyProvider(settings.tavily_api_key or "", timeout=timeout)
     else:
-        raise RuntimeError(f"Unknown provider: {provider_name}")
-    cache = TTLCache(settings.groundwire_cache_ttl, settings.groundwire_cache_max_items)
+        raise RuntimeError(
+            f"Unknown GROUNDWIRE_PROVIDER '{provider_name}'. "
+            "Choose demo, brave, google, or tavily."
+        )
+
+    cache = TTLCache(
+        settings.groundwire_cache_ttl,
+        settings.groundwire_cache_max_items,
+    )
     return SearchService(provider, cache)
 
 
-app = FastAPI(title="Groundwire", version="0.1.0")
+app = FastAPI(
+    title="Groundwire",
+    description="Provider-neutral web search gateway for local LLM applications.",
+    version="0.2.0",
+)
 service = build_service()
+rate_limiter = SlidingWindowRateLimiter(settings.groundwire_rate_limit_per_minute)
 
 
 @app.get("/health")
@@ -35,14 +61,49 @@ async def health():
 
 
 @app.post("/v1/search", response_model=SearchResponse)
-async def search(request: SearchRequest):
+async def search(
+    request: SearchRequest,
+    http_request: Request,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    configured_key = settings.groundwire_api_key
+    if configured_key and (
+        not x_api_key or not hmac.compare_digest(x_api_key, configured_key)
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+    client_key = http_request.client.host if http_request.client else "unknown"
+    allowed, retry_after = rate_limiter.allow(client_key)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Rate limit exceeded"},
+            headers={"Retry-After": str(retry_after)},
+        )
+
     try:
         results, cached = await service.search(request.query, request.limit)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail="Search provider request failed") from exc
+        logger.exception("Search provider request failed")
+        raise HTTPException(
+            status_code=502,
+            detail="Search provider request failed",
+        ) from exc
+
+    citations = [
+        Citation(
+            id=f"[{result.rank}]",
+            title=result.title,
+            url=result.url,
+            source=result.source,
+            published_at=result.published_at,
+        )
+        for result in results
+    ]
     return SearchResponse(
         query=request.query,
         results=results,
+        citations=citations,
         provider=service.provider.name,
         cached=cached,
     )

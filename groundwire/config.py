@@ -3,12 +3,23 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="", case_sensitive=False, extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="",
+        case_sensitive=False,
+        extra="ignore",
+    )
 
     groundwire_provider: str = Field(default="demo", alias="GROUNDWIRE_PROVIDER")
-    groundwire_cache_ttl: int = Field(default=60, alias="GROUNDWIRE_CACHE_TTL")
-    groundwire_cache_max_items: int = Field(default=256, alias="GROUNDWIRE_CACHE_MAX_ITEMS")
+    groundwire_cache_ttl: int = Field(default=60, ge=0, alias="GROUNDWIRE_CACHE_TTL")
+    groundwire_cache_max_items: int = Field(default=256, ge=1, alias="GROUNDWIRE_CACHE_MAX_ITEMS")
+    groundwire_request_timeout: float = Field(default=15.0, gt=0, le=120, alias="GROUNDWIRE_REQUEST_TIMEOUT")
+    groundwire_rate_limit_per_minute: int = Field(default=60, ge=0, alias="GROUNDWIRE_RATE_LIMIT_PER_MINUTE")
+    groundwire_api_key: str | None = Field(default=None, alias="GROUNDWIRE_API_KEY")
+
     brave_api_key: str | None = Field(default=None, alias="BRAVE_API_KEY")
+    google_api_key: str | None = Field(default=None, alias="GOOGLE_API_KEY")
+    google_cse_id: str | None = Field(default=None, alias="GOOGLE_CSE_ID")
+    tavily_api_key: str | None = Field(default=None, alias="TAVILY_API_KEY")
 
 
 settings = Settings()

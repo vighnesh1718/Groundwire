@@ -1,0 +1,10 @@
+services:
+  groundwire:
+    build: .
+    image: groundwire:local
+    container_name: groundwire
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
