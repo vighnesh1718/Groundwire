@@ -52,6 +52,18 @@ Tantivy is an indexing library, not a hosted search service. Groundwire owns the
 
 This is an early search-engine implementation. It does not yet crawl the entire internet, execute JavaScript, index PDFs, calculate PageRank, or provide a distributed multi-node index.
 
+## What's new
+
+Recent improvements to Groundwire's core engine:
+
+- **Query-aware snippets:** Result previews now highlight the passage where your query terms actually appear, instead of only using the page description or opening text.
+- **Safer, crash-free search:** Queries containing special syntax (like `C++`, `foo:bar`, or unbalanced quotes) fall back to plain-word search, and unparseable page dates safely become `null`.
+- **Faster batched indexing:** The crawler buffers writes and commits/reloads Tantivy every `--commit-every` pages (default `25`) instead of after every single page.
+- **Conditional recrawling (`--recrawl`):** Stores HTTP `ETag` and `Last-Modified` validators in SQLite and sends `If-None-Match` / `If-Modified-Since` headers on recrawl (handling `304 Not Modified`).
+- **Canonical URL & redirect cleanup:** Extracts `<link rel="canonical">`, deduplicates links, orders the frontier by depth (true BFS), and marks redirect targets as done to avoid duplicate fetches.
+- **Stronger API & provider defaults:** Protects `/v1/index/stats` with the same optional API key and rate limit as `/v1/search`, lazily opens the local index, scopes cache keys by provider, and hardens `BraveProvider` parsing.
+- **Evaluation helpers:** Added `MRR` and `NDCG@k` metrics in `groundwire.indexing.evaluation` to measure ranking quality as the index evolves.
+
 ## Architecture
 
 ~~~text
@@ -151,7 +163,7 @@ curl -X POST http://127.0.0.1:8000/v1/search \
   -d '{"query":"python asyncio task groups","limit":5}'
 ~~~
 
-The first time the server starts it creates an empty local index. Crawl some pages before expecting search results.
+The local index is created lazily the first time a search, health check, or stats endpoint runs. Crawl some pages before expecting search results.
 
 ## CLI reference
 
@@ -244,6 +256,8 @@ Tantivy retrieves candidates using BM25 over the title and body fields, with the
 | Publication freshness | 5% | Small recency preference |
 | Content length quality | 4% | Downweight very thin text |
 
+For each returned result, Groundwire also builds a **query-aware snippet** centered on the strongest matching passage in the extracted body text (falling back to the meta description or lead text when no query terms appear in the body). Queries containing special syntax characters (such as `C++`, colons, or unbalanced quotes) automatically fall back to plain-word parsing instead of failing.
+
 These are initial heuristic weights, not learned ranking coefficients. The ranking module records its individual signals in the candidate pipeline to make later evaluation and tuning easier. Domain authority, link graph metrics, language-aware ranking, semantic retrieval, and learned-to-rank are future work.
 
 ## Crawler safety and scope
@@ -318,7 +332,7 @@ pip install -e ".[dev]"
 pytest -q
 ~~~
 
-CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and scope checks, extraction, ranking, index upserts/search, and the API. CI does not crawl live sites or verify real DNS behavior. Run a small crawl against a site you control before a production deployment.
+CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and scope checks, HTML/canonical extraction, SQLite frontier state and migration, mocked crawling (robots, redirects, malformed headers, size caps, conditional recrawling), ranking and snippets, evaluation metrics, index batching and query parsing, service caching, provider adapters, and API auth/rate-limit/error paths. CI does not crawl live sites or verify real DNS behavior. Run a small crawl against a site you control before a production deployment.
 
 ## Roadmap
 
