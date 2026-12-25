@@ -1,69 +1,105 @@
 # Groundwire
 
-**A self-hostable web-search gateway for local LLMs and AI agents.**
+**An independent, self-hostable web search engine with its own crawler, index, and ranking layer.**
 
-Groundwire gives applications a provider-neutral HTTP API for web search. Instead of wiring Brave, Google Programmable Search, or Tavily into every model integration, point your application at Groundwire and switch providers through configuration.
+Groundwire is being built as a search engine—not just an API wrapper around existing search platforms. It discovers public web pages, extracts their main content, stores documents in its own persistent full-text index, and retrieves and ranks pages through its own search API.
 
-It is intended for people running local models with Ollama, self-hosted agents, small applications, and teams that want control over search providers, keys, caching, and deployment.
+The first milestone is intentionally focused: a polite, scope-limited single-node crawler and a local search index that developers can run on their own machines or servers. It is suitable for experiments, curated topic indexes, documentation search, and local-LLM grounding.
 
 - **Maintainer:** Vighnesh
 - **License:** MIT
 - **Python:** 3.10+
-- **Framework:** FastAPI
+- **Index engine:** Tantivy (Rust full-text indexing library with Python bindings)
+- **Crawler state:** SQLite
+- **Content extraction:** Trafilatura + Beautiful Soup
+- **API:** FastAPI
 
-## Purpose
+## What Groundwire is
 
-A local LLM cannot reliably know what changed yesterday. Groundwire is the retrieval bridge: your application decides when to search, Groundwire retrieves web results, and your application passes those sources to the model as context.
+Groundwire owns the search pipeline:
 
-Groundwire does not make a model browse by itself, train a model, or guarantee that a generated answer is true. It supplies a search tool and structured source metadata. The agent/model integration decides when to call it and how to cite returned sources.
+1. **Discover:** start from seed URLs and discover links within the selected site scope.
+2. **Fetch politely:** check robots.txt, apply per-host delays, limit response size, and avoid private network destinations.
+3. **Extract:** remove page boilerplate and extract article text and metadata.
+4. **Deduplicate:** normalize URLs and calculate content fingerprints.
+5. **Index:** write title, body, URL, domain, and metadata into a persistent Tantivy inverted index.
+6. **Retrieve:** use Tantivy's BM25-based full-text retrieval with title-field boosting.
+7. **Rank:** apply Groundwire's first reranking layer using lexical relevance, title match, exact-title phrase, freshness, and content-length signals.
+8. **Serve:** return structured results and citation metadata through a stable HTTP API.
 
-## Features
+Tantivy is an indexing library, not a hosted search service. Groundwire owns the crawler, document pipeline, ranking layer, API, configuration, and deployment. The external search-provider adapters remain optional fallbacks and are not the default search path.
 
-- One normalized `POST /v1/search` endpoint.
-- Adapters for **Brave Search**, **Exa**, and **Tavily**, plus a legacy Google Custom Search adapter for eligible existing accounts.
-- Offline demo provider; no API key needed for development.
-- Normalized title, URL, snippet, source, rank, optional publication date and score.
-- Parallel `citations` array with stable result IDs.
-- Process-local TTL/LRU cache.
-- Per-client in-process rate limiting.
-- Optional API-key protection using `X-API-Key`.
-- Configurable outbound timeout and sanitized API errors.
-- Dockerfile, Compose deployment, and Ollama tool-calling example.
+## Current implementation status
+
+| Capability | Status |
+|---|---|
+| Scope-limited HTTP(S) crawler | Implemented |
+| robots.txt checks and per-host delay | Implemented |
+| Public-address checks and redirect revalidation | Implemented |
+| HTML article extraction and metadata | Implemented |
+| URL normalization and content fingerprinting | Implemented |
+| Persistent SQLite crawl frontier | Implemented |
+| Persistent Tantivy inverted index | Implemented |
+| URL-based document replacement | Implemented |
+| BM25 retrieval with boosted title field | Implemented |
+| Groundwire first-pass ranking layer | Implemented |
+| CLI for crawl, search, and stats | Implemented |
+| FastAPI search and index stats endpoints | Implemented |
+| Distributed crawling, recrawl scheduler, link graph authority, semantic retrieval | Roadmap |
+
+This is an early search-engine implementation. It does not yet crawl the entire internet, execute JavaScript, index PDFs, calculate PageRank, or provide a distributed multi-node index.
 
 ## Architecture
 
 ~~~text
-Local app / agent / Ollama
-          |
-          | POST /v1/search
-          v
-     Groundwire API
-          |
-   auth + rate limit
-          |
-    TTL/LRU cache
-          |
-    provider adapter
-     /      |       \
-  Brave   Exa     Tavily
-          Google (legacy)
-          |
-   normalized results
-   + citation metadata
-          |
-          v
-Local app adds sources to the model prompt
+Seed URLs
+   |
+   v
+SQLite URL frontier ---- crawl state / duplicate fingerprints
+   |
+   v
+Crawler
+   |-- URL normalization + site scope
+   |-- robots.txt + host delay
+   |-- HTTP fetch + size limits
+   |-- redirect / public-IP checks
+   |
+   v
+HTML extraction (Trafilatura)
+   |
+   v
+Document pipeline
+   |-- metadata
+   |-- content hash
+   |-- same-content deduplication
+   |
+   v
+Tantivy inverted index
+   |
+   v
+Candidate retrieval (BM25)
+   |
+   v
+Groundwire ranking layer
+   |-- title match
+   |-- phrase signal
+   |-- freshness
+   |-- content quality
+   |
+   v
+FastAPI /v1/search ---- CLI search ---- local LLMs and applications
 ~~~
-
-Groundwire is a gateway, not an agent framework. Your application owns the prompt, tool-call policy, final response, and source-quality decisions.
 
 ## Quick start
 
-### 1. Clone and install
+### 1. Install
+
+Clone the repository and install Groundwire with its development tools:
 
 ~~~bash
 git clone https://github.com/vighnesh1718/Groundwire.git
 cd Groundwire
+
 python -m venv .venv
 
 # macOS / Linux
@@ -75,143 +111,98 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ~~~
 
-### 2. Start the API
+The Tantivy Python binding is pinned to the 0.26.x line to retain compatibility with Python 3.10. If your platform does not have a compatible wheel, package installation may require a Rust toolchain.
 
-The default provider is `demo`, so no credentials are needed.
+### 2. Crawl a small site
+
+Start with a documentation page or a site that you own or are allowed to crawl:
 
 ~~~bash
-uvicorn groundwire.main:app --host 127.0.0.1 --port 8000 --reload
+groundwire crawl https://docs.python.org/3/ \
+  --max-pages 100 \
+  --max-depth 2 \
+  --delay 2
 ~~~
 
-Interactive API docs: `http://127.0.0.1:8000/docs`. Health check: `GET /health`.
+This crawls up to 100 HTML pages, following links up to depth 2. The crawler restricts discovery to the seed host and its subdomains by default. Use `--exact-hosts-only` to disable subdomain discovery.
 
-### 3. Search
+The crawler uses a minimum delay of two seconds between requests to the same host. A longer crawl delay declared in robots.txt takes precedence.
+
+### 3. Search your index
+
+~~~bash
+groundwire search "python asyncio task groups" --limit 10
+~~~
+
+### 4. Start the HTTP API
+
+~~~bash
+uvicorn groundwire.main:app --host 127.0.0.1 --port 8000
+~~~
+
+Search your own index:
 
 ~~~bash
 curl -X POST http://127.0.0.1:8000/v1/search \
   -H "Content-Type: application/json" \
-  -d '{"query":"What is Ollama?","limit":5}'
+  -d '{"query":"python asyncio task groups","limit":5}'
 ~~~
 
-The demo provider returns sample `example.com` results, not live search results. Configure a live provider to retrieve current pages.
+The first time the server starts it creates an empty local index. Crawl some pages before expecting search results.
 
-Example response shape:
+## CLI reference
 
-~~~json
-{
-  "query": "What is Ollama?",
-  "provider": "demo",
-  "cached": false,
-  "results": [
-    {
-      "title": "Demo result 1: What is Ollama?",
-      "url": "https://example.com/search-result-1",
-      "snippet": "This is sample data from Groundwire's offline demo provider.",
-      "source": "example.com",
-      "rank": 1,
-      "published_at": null,
-      "score": null
-    }
-  ],
-  "citations": [
-    {
-      "id": "[1]",
-      "title": "Demo result 1: What is Ollama?",
-      "url": "https://example.com/search-result-1",
-      "source": "example.com",
-      "published_at": null
-    }
-  ]
-}
-~~~
+Groundwire installs a `groundwire` command.
 
-## Configure a provider
-
-Copy the environment template and edit it:
+### Crawl
 
 ~~~bash
-cp .env.example .env
+groundwire crawl URL [URL ...] \
+  --max-pages 100 \
+  --max-depth 2 \
+  --delay 2 \
+  --timeout 15 \
+  --max-bytes 2000000 \
+  --index-path data/index \
+  --state-path data/crawl.sqlite3
 ~~~
 
-Restart Groundwire after changing environment variables.
+Options:
+- `--max-pages`: maximum successful HTML page downloads in one run.
+- `--max-depth`: maximum link depth from the seed URLs.
+- `--delay`: minimum seconds between requests to the same host.
+- `--timeout`: per-request timeout in seconds.
+- `--max-bytes`: maximum decoded response size for one page.
+- `--exact-hosts-only`: do not follow links to subdomains.
+- `--index-path` and `--state-path`: persistent index and frontier locations.
 
-### Brave Search
+The crawl frontier is persistent. URLs already marked as completed are not automatically revisited by a later command yet; a freshness-aware recrawl scheduler is planned.
 
-Obtain a Brave Search API key, then set:
+### Search
 
-~~~dotenv
-GROUNDWIRE_PROVIDER=brave
-BRAVE_API_KEY=your_brave_api_key
+~~~bash
+groundwire search "your search terms" --limit 10
 ~~~
 
-The adapter sends the key in Brave's `X-Subscription-Token` header.
+Searches the local Tantivy index and prints JSON containing rank, URL, title, snippet, source, and score.
 
-### Google Custom Search (legacy; retiring January 1, 2027)
+### Stats
 
-Google states that the Custom Search JSON API is closed to new customers and that existing customers must transition by **January 1, 2027**. This adapter is retained temporarily for existing customers only. Do not select it for a new deployment; use Exa, Brave, or Tavily instead.
-
-Existing eligible customers can configure their already-issued credentials:
-
-~~~dotenv
-GROUNDWIRE_PROVIDER=google
-GOOGLE_API_KEY=your_existing_google_api_key
-GOOGLE_CSE_ID=your_existing_search_engine_id
+~~~bash
+groundwire stats
 ~~~
 
-The adapter requests at most 10 results per provider call. The Google service's announced retirement date is imminent, so this compatibility adapter will be removed after the upstream service is discontinued.
+Displays indexed document counts, Tantivy segments, and crawl-frontier state.
 
-### Tavily
-
-Obtain a Tavily API key, then set:
-
-~~~dotenv
-GROUNDWIRE_PROVIDER=tavily
-TAVILY_API_KEY=your_tavily_api_key
-~~~
-
-The adapter maps Tavily's result content, relevance score, and publication date (when provided) into the common response.
-
-### Exa
-
-1. Create an Exa API key.
-2. Configure:
-
-~~~dotenv
-GROUNDWIRE_PROVIDER=exa
-EXA_API_KEY=your_exa_api_key
-~~~
-
-The adapter uses Exa's Search API with the automatic search mode and relevance-focused highlights. Exa returns ranked results and may include publication dates.
-
-### Environment variables
-
-| Variable | Default | Purpose |
-|---|---:|---|
-| `GROUNDWIRE_PROVIDER` | `demo` | `demo`, `brave`, `exa`, `google` (legacy), or `tavily` |
-| `GROUNDWIRE_CACHE_TTL` | `60` | Cache lifetime in seconds; `0` disables useful cache hits |
-| `GROUNDWIRE_CACHE_MAX_ITEMS` | `256` | Maximum cached queries per process |
-| `GROUNDWIRE_REQUEST_TIMEOUT` | `15` | Outbound provider timeout in seconds |
-| `GROUNDWIRE_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute; `0` disables limiting |
-| `GROUNDWIRE_API_KEY` | empty | Optional key required in `X-API-Key` |
-| `BRAVE_API_KEY` | empty | Brave credential |
-| `GOOGLE_API_KEY` | empty | Google Custom Search credential |
-| `GOOGLE_CSE_ID` | empty | Google search engine ID |
-| `TAVILY_API_KEY` | empty | Tavily credential |
-| `EXA_API_KEY` | empty | Exa credential |
-
-Never commit `.env` or include provider keys in issues. `.env.example` contains placeholders only.
-
-## API reference
+## Search API
 
 ### `GET /health`
 
-Returns process health and the configured provider name.
+Returns process health, the active backend, and (for the local backend) the indexed document count.
 
-~~~json
-{"status":"ok","provider":"brave"}
-~~~
+### `GET /v1/index/stats`
 
-This is not an upstream credential or provider-availability check.
+Returns local index statistics, including the document count, segment count, and index path. Returns HTTP 409 when an external fallback provider is selected.
 
 ### `POST /v1/search`
 
@@ -219,68 +210,100 @@ Request:
 
 ~~~json
 {
-  "query": "latest developments in local language models",
+  "query": "python asyncio task groups",
   "limit": 5
 }
 ~~~
 
 - `query`: required string, 1–1000 characters.
-- `limit`: optional integer, 1–20; default 5.
+- `limit`: optional integer, 1–20; defaults to 5.
 
-Response fields:
+The response contains:
+- `provider`: `local` when Groundwire's own index is used.
+- `results`: ordered results with title, URL, snippet, source, rank, and score.
+- `citations`: matching title, URL, source, and citation ID (for example `[1]`).
+- `cached`: whether the process-local query cache supplied the result.
 
-| Field | Meaning |
-|---|---|
-| `query` | Original query |
-| `provider` | Adapter used |
-| `cached` | Whether results came from this process's cache |
-| `results` | Normalized search results |
-| `citations` | Compact attribution records for the results |
+When `GROUNDWIRE_API_KEY` is configured, send it using `X-API-Key`. Rate limiting is per client IP and process. Error codes include 401 (authentication), 422 (invalid request), 429 (rate limit), and 502 (search operation failed).
 
-Each result contains `title`, `url`, `snippet`, `source`, and `rank`, plus optional `published_at` and `score`. Citation IDs (`[1]`, `[2]`, …) correspond to result ranks. Use the returned URL; do not ask the model to invent citations.
+## How ranking works today
 
-Errors:
-- `422` invalid request.
-- `401` missing/invalid API key when authentication is configured.
-- `429` per-client rate limit exceeded; includes `Retry-After`.
-- `502` upstream search request failed. Raw upstream bodies and secrets are not returned.
+Tantivy retrieves candidates using BM25 over the title and body fields, with the title field boosted by 3x during query construction. Groundwire then applies a transparent first-stage reranker:
 
-## Use Groundwire with Ollama
+| Signal | Current weight | Purpose |
+|---|---:|---|
+| Normalized BM25 score | 70% | Core lexical relevance |
+| Query-token coverage in title | 16% | Prefer descriptive titles |
+| Exact query phrase in title | 5% | Reward a direct title match |
+| Publication freshness | 5% | Small recency preference |
+| Content length quality | 4% | Downweight very thin text |
 
-`examples/ollama_tool_search.py` is a runnable reference integration. It registers a `web_search` function tool with Ollama, lets the model request a search, calls Groundwire, then returns results and citations to the model.
+These are initial heuristic weights, not learned ranking coefficients. The ranking module records its individual signals in the candidate pipeline to make later evaluation and tuning easier. Domain authority, link graph metrics, language-aware ranking, semantic retrieval, and learned-to-rank are future work.
 
-Pull a model with tool-calling support, for example:
+## Crawler safety and scope
 
-~~~bash
-ollama pull qwen2.5:7b
-~~~
+The crawler is deliberately conservative:
 
-Start Ollama, run Groundwire with a live provider, then:
+- Only HTTP and HTTPS URLs are accepted.
+- Each seed determines the host scope; links outside that scope are ignored.
+- robots.txt is checked before requesting a page. A 4xx robots response is treated as unavailable, while server errors, unexpected redirects, and network failures fail closed.
+- The larger of the configured delay and robots crawl-delay is applied per host.
+- Redirect targets are revalidated for domain scope and public IP addresses.
+- Loopback, private, link-local, reserved, and non-global IP destinations are rejected before a connection is attempted.
+- Only HTML/XHTML responses are extracted. Each page has a configurable response-size cap.
+- Content hashes are stored to avoid indexing identical article content from multiple URLs.
 
-~~~bash
-python examples/ollama_tool_search.py
-~~~
+Run the crawler only on public sites you are permitted to access. Identify the crawler, respect site terms and rate limits, and never attempt to bypass authentication, paywalls, CAPTCHAs, or access controls. robots.txt is a crawler preference protocol, not an access-control or authorization mechanism.
 
-Optional variables:
-- `OLLAMA_BASE_URL` defaults to `http://127.0.0.1:11434`.
-- `OLLAMA_MODEL` defaults to `qwen2.5:7b`.
-- `GROUNDWIRE_URL` defaults to `http://127.0.0.1:8000`.
-- `GROUNDWIRE_API_KEY` is needed only when API-key auth is enabled.
+The current implementation is single-process and sequential. DNS is checked before connection, but this early version is not a hardened multi-tenant crawler and should not be exposed as an arbitrary-URL crawling service.
 
-This is a tool integration, not an automatic browser agent. The model chooses whether to call the tool. Tool-calling behavior differs across models and Ollama versions.
+## Data and deployment
 
-## Docker deployment
+By default Groundwire stores:
+- Tantivy index: `data/index`
+- SQLite frontier: `data/crawl.sqlite3`
+
+Both locations can be changed using environment variables or CLI options. The `data/` directory is ignored by Git because it contains generated crawl and index data, not source code.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GROUNDWIRE_PROVIDER` | `local` | `local` (default), `demo`, `brave`, `exa`, `google` (legacy), or `tavily` |
+| `GROUNDWIRE_INDEX_PATH` | `data/index` | Local Tantivy index directory |
+| `GROUNDWIRE_CRAWL_DB_PATH` | `data/crawl.sqlite3` | SQLite frontier database |
+| `GROUNDWIRE_CRAWLER_USER_AGENT` | GroundwireBot | User-Agent sent by the crawler |
+| `GROUNDWIRE_CACHE_TTL` | `30` | Search cache lifetime in seconds |
+| `GROUNDWIRE_CACHE_MAX_ITEMS` | `512` | Maximum cached queries per API process |
+| `GROUNDWIRE_REQUEST_TIMEOUT` | `15` | Default provider/API timeout |
+| `GROUNDWIRE_RATE_LIMIT_PER_MINUTE` | `60` | Search API requests per client per minute; `0` disables it |
+| `GROUNDWIRE_API_KEY` | empty | Optional API key for the search API |
+
+### Docker
 
 ~~~bash
 cp .env.example .env
-# Edit .env and select a live provider if live results are required.
 docker compose up --build -d
-docker compose logs -f
 ~~~
 
-The API is exposed on port `8000`. Stop it with `docker compose down`.
+The Compose file mounts a named volume at `/app/data` so the index and frontier survive container replacement. Crawl from inside the container:
 
-For public deployments, put Groundwire behind TLS and an authenticated reverse proxy, set `GROUNDWIRE_API_KEY`, restrict inbound access with a firewall, and keep the environment file private.
+~~~bash
+docker compose exec groundwire groundwire crawl https://docs.python.org/3/ --max-pages 100 --max-depth 2 --delay 2
+~~~
+
+Search API is available on port 8000. Put it behind TLS and a reverse proxy before exposing it publicly. Set `GROUNDWIRE_API_KEY` and firewall the service. Do not expose crawler command execution to untrusted users.
+
+## Optional external fallbacks
+
+Groundwire's own local index is the default and primary architecture. The existing adapters remain available for comparison or fallback while the independent index grows:
+
+- Brave: `GROUNDWIRE_PROVIDER=brave` and `BRAVE_API_KEY`.
+- Exa: `GROUNDWIRE_PROVIDER=exa` and `EXA_API_KEY`.
+- Tavily: `GROUNDWIRE_PROVIDER=tavily` and `TAVILY_API_KEY`.
+- Google Custom Search: retained as a legacy adapter for existing eligible customers only; the upstream API is scheduled to retire on January 1, 2027.
+
+Selecting a fallback provider routes the search API through that provider rather than through the local index. The crawler and Tantivy index remain the core Groundwire project.
 
 ## Development and tests
 
@@ -289,31 +312,46 @@ pip install -e ".[dev]"
 pytest -q
 ~~~
 
-GitHub Actions tests Python 3.10, 3.11, and 3.12. Unit tests cover the API contract, Google/Tavily normalization, caching, and rate limiting. CI does not make live provider calls; test real credentials separately before deployment.
-
-## Operational notes and limitations
-
-- Cache and rate limiter are **in-memory and process-local**. They reset on restart and are not shared between workers or replicas. Use one worker per instance for predictable limits; add a shared Redis implementation before horizontal scaling.
-- Rate limits use the client IP visible to the ASGI app. Configure trusted proxy handling deliberately; do not blindly trust arbitrary forwarded headers.
-- A static API key helps protect a private service but does not replace TLS, user-level authorization, secret rotation, or a production identity system.
-- Search providers have separate pricing, quotas, regions, and terms. Groundwire does not bundle paid search access.
-- Snippets and dates are provider-supplied and may be incomplete or stale. Verify important claims at the source URL.
-- Demo output is sample data and must not be treated as current facts.
-
-## Contributing
-
-Bug reports, provider adapters, tests, docs, and deployment feedback are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a pull request.
+CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and scope checks, extraction, ranking, index upserts/search, and the API. CI does not crawl live sites or verify real DNS behavior. Run a small crawl against a site you control before a production deployment.
 
 ## Roadmap
 
-- [x] Brave, Exa, and Tavily adapters; legacy Google Custom Search compatibility
-- [x] Citation metadata
-- [x] Ollama tool-calling example
-- [x] Docker and Compose deployment
-- [x] Optional authentication, rate limiting, and TTL/LRU cache
-- [ ] Redis-backed shared cache and distributed rate limiting
-- [ ] Provider health probes and observability metrics
-- [ ] More adapters based on community demand
+### Phase 1 — Single-node independent search engine
+- [x] Durable SQLite URL frontier
+- [x] Scope-limited HTTP(S) crawler
+- [x] robots.txt checks and per-host politeness delay
+- [x] HTML article extraction and metadata
+- [x] URL normalization and content fingerprints
+- [x] Tantivy persistent inverted index
+- [x] BM25 candidate retrieval and title boosting
+- [x] First-party heuristic reranking
+- [x] CLI, API, stats, and Docker data persistence
+
+### Phase 2 — Better search quality and recrawling
+- [ ] Scheduled recrawling using HTTP ETag and Last-Modified
+- [ ] Canonical URL and redirect consolidation
+- [ ] Better language detection and language-specific analysis
+- [ ] Search evaluation dataset with NDCG@10 and MRR
+- [ ] Ranking experiments and query suggestions
+- [ ] PDF and structured-document indexing
+
+### Phase 3 — Link graph and scale
+- [ ] Link graph storage and authority signals
+- [ ] Distributed crawl workers and partitioned frontier
+- [ ] Shared index strategy and replication
+- [ ] Queue backends and robust retry/dead-letter handling
+- [ ] Metrics, tracing, crawl dashboards, and index maintenance
+
+### Phase 4 — AI-native retrieval
+- [ ] Semantic/hybrid retrieval and reranking
+- [ ] Passage-level retrieval and concise grounded snippets
+- [ ] Freshness-aware query routing
+- [ ] Ollama tool integration for the local search engine
+- [ ] Optional local embedding models and vector search
+
+## Contributing
+
+Provider adapters, crawler safety improvements, extraction tests, ranking evaluation data, and documentation are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ## Maintainer
 
