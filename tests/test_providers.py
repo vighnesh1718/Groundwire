@@ -1,3 +1,4 @@
+from groundwire.providers.exa import ExaProvider
 from groundwire.providers.google import GoogleProvider
 from groundwire.providers.tavily import TavilyProvider
 
@@ -48,5 +49,27 @@ def test_tavily_provider_normalizes_score_and_date():
 
     assert len(results) == 1
     assert results[0].score == 0.91
+    assert results[0].published_at is not None
+    assert results[0].source == "example.com"
+
+
+
+def test_exa_provider_normalizes_highlights_and_publication_date():
+    results = ExaProvider.parse_results(
+        {
+            "results": [
+                {
+                    "title": "Exa result",
+                    "url": "https://example.com/exa",
+                    "highlights": ["First useful passage.", "Second passage."],
+                    "publishedDate": "2026-12-22T00:00:00.000Z",
+                }
+            ]
+        },
+        5,
+    )
+
+    assert len(results) == 1
+    assert results[0].snippet == "First useful passage. Second passage."
     assert results[0].published_at is not None
     assert results[0].source == "example.com"

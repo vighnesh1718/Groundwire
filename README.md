@@ -20,7 +20,7 @@ Groundwire does not make a model browse by itself, train a model, or guarantee t
 ## Features
 
 - One normalized `POST /v1/search` endpoint.
-- Adapters for **Brave Search**, **Google Programmable Search Engine (Custom Search JSON API)**, and **Tavily**.
+- Adapters for **Brave Search**, **Exa**, and **Tavily**, plus a legacy Google Custom Search adapter for eligible existing accounts.
 - Offline demo provider; no API key needed for development.
 - Normalized title, URL, snippet, source, rank, optional publication date and score.
 - Parallel `citations` array with stable result IDs.
@@ -45,7 +45,8 @@ Local app / agent / Ollama
           |
     provider adapter
      /      |       \
-  Brave   Google   Tavily
+  Brave   Exa     Tavily
+          Google (legacy)
           |
    normalized results
    + citation metadata
@@ -145,20 +146,19 @@ BRAVE_API_KEY=your_brave_api_key
 
 The adapter sends the key in Brave's `X-Subscription-Token` header.
 
-### Google Programmable Search
+### Google Custom Search (legacy; retiring January 1, 2027)
 
-1. Create a Programmable Search Engine and configure its web coverage.
-2. Enable the Custom Search JSON API in its Google Cloud project.
-3. Obtain an API key and the search engine ID (`cx`).
-4. Configure:
+Google states that the Custom Search JSON API is closed to new customers and that existing customers must transition by **January 1, 2027**. This adapter is retained temporarily for existing customers only. Do not select it for a new deployment; use Exa, Brave, or Tavily instead.
+
+Existing eligible customers can configure their already-issued credentials:
 
 ~~~dotenv
 GROUNDWIRE_PROVIDER=google
-GOOGLE_API_KEY=your_google_api_key
-GOOGLE_CSE_ID=your_search_engine_id
+GOOGLE_API_KEY=your_existing_google_api_key
+GOOGLE_CSE_ID=your_existing_search_engine_id
 ~~~
 
-Google's API allows at most 10 results per request. Groundwire accepts `limit` up to 20 for a common API contract, but Google returns no more than 10.
+The adapter requests at most 10 results per provider call. The Google service's announced retirement date is imminent, so this compatibility adapter will be removed after the upstream service is discontinued.
 
 ### Tavily
 
@@ -170,6 +170,18 @@ TAVILY_API_KEY=your_tavily_api_key
 ~~~
 
 The adapter maps Tavily's result content, relevance score, and publication date (when provided) into the common response.
+
+### Exa
+
+1. Create an Exa API key.
+2. Configure:
+
+~~~dotenv
+GROUNDWIRE_PROVIDER=exa
+EXA_API_KEY=your_exa_api_key
+~~~
+
+The adapter uses Exa's Search API with the automatic search mode and relevance-focused highlights. Exa returns ranked results and may include publication dates.
 
 ### Environment variables
 
@@ -293,7 +305,7 @@ Bug reports, provider adapters, tests, docs, and deployment feedback are welcome
 
 ## Roadmap
 
-- [x] Brave, Google Custom Search, and Tavily adapters
+- [x] Brave, Exa, and Tavily adapters; legacy Google Custom Search compatibility
 - [x] Citation metadata
 - [x] Ollama tool-calling example
 - [x] Docker and Compose deployment

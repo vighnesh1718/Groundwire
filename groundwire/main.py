@@ -8,6 +8,7 @@ from groundwire.cache import TTLCache
 from groundwire.config import settings
 from groundwire.providers.brave import BraveProvider
 from groundwire.providers.demo import DemoProvider
+from groundwire.providers.exa import ExaProvider
 from groundwire.providers.google import GoogleProvider
 from groundwire.providers.tavily import TavilyProvider
 from groundwire.rate_limit import SlidingWindowRateLimiter
@@ -25,6 +26,8 @@ def build_service():
         provider = DemoProvider()
     elif provider_name == "brave":
         provider = BraveProvider(settings.brave_api_key or "", timeout=timeout)
+    elif provider_name == "exa":
+        provider = ExaProvider(settings.exa_api_key or "", timeout=timeout)
     elif provider_name == "google":
         provider = GoogleProvider(
             settings.google_api_key or "",
@@ -36,7 +39,7 @@ def build_service():
     else:
         raise RuntimeError(
             f"Unknown GROUNDWIRE_PROVIDER '{provider_name}'. "
-            "Choose demo, brave, google, or tavily."
+            "Choose demo, brave, exa, google, or tavily."
         )
 
     cache = TTLCache(
@@ -84,11 +87,11 @@ async def search(
     try:
         results, cached = await service.search(request.query, request.limit)
     except Exception as exc:
-        logger.exception("Search provider request failed")
+        logger.error("Search provider %s failed (%s)", service.provider.name, type(exc).__name__)
         raise HTTPException(
             status_code=502,
             detail="Search provider request failed",
-        ) from exc
+        ) from None
 
     citations = [
         Citation(

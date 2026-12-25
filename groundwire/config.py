@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     google_api_key: str | None = Field(default=None, alias="GOOGLE_API_KEY")
     google_cse_id: str | None = Field(default=None, alias="GOOGLE_CSE_ID")
     tavily_api_key: str | None = Field(default=None, alias="TAVILY_API_KEY")
+    exa_api_key: str | None = Field(default=None, alias="EXA_API_KEY")
 
 
 settings = Settings()
