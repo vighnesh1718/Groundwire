@@ -46,7 +46,7 @@ class TantivyIndexStore:
             if not url or not title or not body:
                 continue
 
-            writer.delete_documents("url", url)
+            writer.delete_documents_by_term("url", url)
             doc = tantivy.Document()
             values = {
                 "url": url,
