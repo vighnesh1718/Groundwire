@@ -1,3 +1,3 @@
-"""Groundwire: a web-search gateway for local LLM applications."""
+"""Groundwire: an independent web search engine with its own crawler and index."""
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
