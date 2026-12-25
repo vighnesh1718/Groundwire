@@ -26,6 +26,8 @@ def _parser() -> argparse.ArgumentParser:
     crawl.add_argument("--timeout", type=float, default=settings.groundwire_request_timeout)
     crawl.add_argument("--max-bytes", type=int, default=2_000_000)
     crawl.add_argument("--exact-hosts-only", action="store_true")
+    crawl.add_argument("--commit-every", type=int, default=25)
+    crawl.add_argument("--recrawl", action="store_true", help="Re-queue completed URLs for conditional recrawling")
     crawl.add_argument("--index-path", default=settings.groundwire_index_path)
     crawl.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
 
@@ -51,6 +53,8 @@ async def _run_crawl(args) -> None:
         max_bytes_per_page=max(1024, args.max_bytes),
         user_agent=settings.groundwire_crawler_user_agent,
         include_subdomains=not args.exact_hosts_only,
+        commit_every=max(1, args.commit_every),
+        recrawl=args.recrawl,
     )
     try:
         crawler = Crawler(index, frontier, config)
@@ -61,6 +65,8 @@ async def _run_crawl(args) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     args = _parser().parse_args()
     if args.command == "crawl":
         asyncio.run(_run_crawl(args))

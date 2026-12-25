@@ -11,11 +11,14 @@ def parse_published_date(value):
     if not isinstance(value, str):
         return None
 
-    normalized = value.replace("Z", "+00:00")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    normalized = cleaned.replace("Z", "+00:00")
     try:
         return datetime.fromisoformat(normalized)
     except ValueError:
         try:
-            return parsedate_to_datetime(value)
+            return parsedate_to_datetime(cleaned)
         except (TypeError, ValueError, OverflowError):
             return None

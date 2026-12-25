@@ -9,7 +9,14 @@ class LocalSearchProvider:
     name = "local"
 
     def __init__(self, index_path: str | Path = "data/index"):
-        self.index = TantivyIndexStore(index_path)
+        self.index_path = Path(index_path)
+        self._index: TantivyIndexStore | None = None
+
+    @property
+    def index(self) -> TantivyIndexStore:
+        if self._index is None:
+            self._index = TantivyIndexStore(self.index_path)
+        return self._index
 
     async def search(self, query: str, limit: int):
         return self.index.search(query, limit)

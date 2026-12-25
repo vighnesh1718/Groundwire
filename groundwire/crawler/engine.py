@@ -23,6 +23,17 @@ class CrawlConfig:
     max_bytes_per_page: int = 2_000_000
     user_agent: str = "GroundwireBot/0.1 (+https://github.com/vighnesh1718/Groundwire)"
     include_subdomains: bool = True
+    commit_every: int = 25
+    recrawl: bool = False
+
+
+@dataclass
+class _DownloadResult:
+    url: str
+    html: str = ""
+    not_modified: bool = False
+    etag: str = ""
+    last_modified: str = ""
 
 
 class Crawler:
@@ -67,7 +78,11 @@ class Crawler:
         if parser is None:
             return True, 0.0
         allowed = parser.can_fetch(self.config.user_agent, url)
-        delay = parser.crawl_delay(self.config.user_agent) or parser.crawl_delay("*") or 0
+        delay = parser.crawl_delay(self.config.user_agent)
+        if delay is None:
+            delay = parser.crawl_delay("*")
+        if delay is None:
+            delay = 0
         return allowed, float(delay)
 
     async def _wait_for_host(self, host: str, robots_delay: float) -> None:
@@ -84,7 +99,7 @@ class Crawler:
         client: httpx.AsyncClient,
         start_url: str,
         allowed_domains: set[str],
-    ) -> tuple[str, str] | None:
+    ) -> _DownloadResult | None:
         current = start_url
         for _ in range(6):
             current = normalize_url(current) or ""
@@ -101,14 +116,33 @@ class Crawler:
                 return None
             await self._wait_for_host(host, robots_delay)
 
+            etag, last_modified = self.frontier.get_cache_validators(current)
+            headers: dict[str, str] = {}
+            if etag:
+                headers["If-None-Match"] = etag
+            if last_modified:
+                headers["If-Modified-Since"] = last_modified
+
             try:
-                async with client.stream("GET", current, follow_redirects=False) as response:
+                async with client.stream(
+                    "GET",
+                    current,
+                    headers=headers,
+                    follow_redirects=False,
+                ) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = response.headers.get("location")
                         if not location:
                             return None
                         current = urljoin(current, location)
                         continue
+                    if response.status_code == 304:
+                        return _DownloadResult(
+                            url=current,
+                            not_modified=True,
+                            etag=response.headers.get("etag") or etag,
+                            last_modified=response.headers.get("last-modified") or last_modified,
+                        )
                     if response.status_code != 200:
                         return None
 
@@ -116,8 +150,13 @@ class Crawler:
                     if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
                         return None
                     content_length = response.headers.get("content-length")
-                    if content_length and int(content_length) > self.config.max_bytes_per_page:
-                        return None
+                    if content_length:
+                        try:
+                            if int(content_length) > self.config.max_bytes_per_page:
+                                return None
+                        except ValueError:
+                            # Ignore malformed Content-Length headers; stream cap still applies.
+                            pass
 
                     chunks = []
                     total = 0
@@ -127,12 +166,20 @@ class Crawler:
                             return None
                         chunks.append(chunk)
                     body = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
-                    return current, body
+                    return _DownloadResult(
+                        url=current,
+                        html=body,
+                        etag=response.headers.get("etag") or "",
+                        last_modified=response.headers.get("last-modified") or "",
+                    )
             except (httpx.HTTPError, UnicodeError, ValueError):
                 return None
         return None
 
     async def crawl(self, seeds: list[str]) -> dict:
+        if self.config.recrawl:
+            self.frontier.requeue_completed()
+
         allowed_domains: set[str] = set()
         normalized_seeds = []
         for seed in seeds:
@@ -145,64 +192,102 @@ class Crawler:
         for seed in normalized_seeds:
             self.frontier.enqueue(seed, 0)
 
-        fetched = indexed = duplicates = skipped = 0
+        commit_every = max(1, int(self.config.commit_every))
+        pending_docs: list[dict] = []
+        fetched = indexed = duplicates = skipped = not_modified = 0
         client_timeout = httpx.Timeout(self.config.request_timeout)
+
+        def flush_pending() -> None:
+            if pending_docs:
+                self.index.upsert_documents(pending_docs, commit=True)
+                pending_docs.clear()
+
         async with httpx.AsyncClient(
             headers={"User-Agent": self.config.user_agent},
             timeout=client_timeout,
             follow_redirects=False,
             trust_env=False,
         ) as client:
-            while fetched < self.config.max_pages:
-                item = self.frontier.next_url()
-                if item is None:
-                    break
-                url, depth = item
-                if depth > self.config.max_depth or not await is_public_http_url(url):
-                    self.frontier.mark(url, "skipped")
-                    skipped += 1
-                    continue
+            try:
+                while fetched < self.config.max_pages:
+                    item = self.frontier.next_url()
+                    if item is None:
+                        break
+                    url, depth = item
+                    if depth > self.config.max_depth or not await is_public_http_url(url):
+                        self.frontier.mark(url, "skipped")
+                        skipped += 1
+                        continue
 
-                downloaded = await self._download(client, url, allowed_domains)
-                if downloaded is None:
-                    self.frontier.mark(url, "skipped")
-                    skipped += 1
-                    continue
+                    downloaded = await self._download(client, url, allowed_domains)
+                    if downloaded is None:
+                        self.frontier.mark(url, "skipped")
+                        skipped += 1
+                        continue
 
-                final_url, html = downloaded
-                page = extract_page(html, final_url)
-                fetched += 1
-                if page is None:
-                    self.frontier.mark(url, "skipped")
-                    skipped += 1
-                    continue
+                    if downloaded.not_modified:
+                        not_modified += 1
+                        self.frontier.mark(url, "done")
+                        if downloaded.url != url:
+                            self.frontier.mark_upsert(downloaded.url, depth, "done")
+                        continue
 
-                if self.frontier.has_duplicate_content(final_url, page["content_hash"]):
-                    duplicates += 1
-                else:
-                    self.index.upsert_documents([page])
-                    self.frontier.record_indexed(final_url, page["content_hash"])
-                    indexed += 1
+                    final_url = downloaded.url
+                    page = extract_page(downloaded.html, final_url)
+                    fetched += 1
+                    if page is None:
+                        self.frontier.mark(url, "skipped")
+                        skipped += 1
+                        continue
 
-                if depth < self.config.max_depth:
-                    for link in page["links"]:
-                        normalized_link = normalize_url(link)
-                        if not normalized_link:
-                            continue
-                        link_host = urlsplit(normalized_link).hostname or ""
+                    if self.frontier.has_duplicate_content(final_url, page["content_hash"]):
+                        duplicates += 1
+                    else:
+                        pending_docs.append(page)
+                        self.frontier.record_indexed(
+                            final_url,
+                            page["content_hash"],
+                            etag=downloaded.etag,
+                            last_modified=downloaded.last_modified,
+                        )
+                        indexed += 1
+                        if len(pending_docs) >= commit_every:
+                            flush_pending()
+
+                    canonical_url = normalize_url(page.get("canonical_url") or "")
+                    if canonical_url and canonical_url != final_url:
+                        canonical_host = urlsplit(canonical_url).hostname or ""
                         if host_is_allowed(
-                            link_host,
+                            canonical_host,
                             allowed_domains,
                             self.config.include_subdomains,
                         ):
-                            self.frontier.enqueue(normalized_link, depth + 1)
+                            self.frontier.enqueue(canonical_url, depth)
 
-                self.frontier.mark(url, "done")
+                    if depth < self.config.max_depth:
+                        for link in page["links"]:
+                            normalized_link = normalize_url(link)
+                            if not normalized_link:
+                                continue
+                            link_host = urlsplit(normalized_link).hostname or ""
+                            if host_is_allowed(
+                                link_host,
+                                allowed_domains,
+                                self.config.include_subdomains,
+                            ):
+                                self.frontier.enqueue(normalized_link, depth + 1)
+
+                    self.frontier.mark(url, "done")
+                    if final_url != url:
+                        self.frontier.mark_upsert(final_url, depth, "done")
+            finally:
+                flush_pending()
 
         return {
             "fetched": fetched,
             "indexed": indexed,
             "duplicate_content": duplicates,
+            "not_modified": not_modified,
             "failed_or_skipped": skipped,
             "frontier": self.frontier.stats(),
             "index": self.index.stats(),

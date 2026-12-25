@@ -22,7 +22,8 @@ def normalize_url(url: str) -> str | None:
     except (ValueError, UnicodeError):
         return None
 
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
+    host_clean = host.rstrip(".")
+    if host_clean in {"localhost", "localhost.localdomain"} or host_clean.endswith(".localhost"):
         return None
 
     netloc = f"[{host}]" if ":" in host else host
@@ -52,7 +53,7 @@ async def is_public_http_url(url: str) -> bool:
     except ValueError:
         pass
 
-    if host.endswith((".local", ".internal", ".home", ".lan")):
+    if host.rstrip(".").endswith((".local", ".internal", ".home", ".lan")):
         return False
 
     port = parts.port or (443 if parts.scheme == "https" else 80)

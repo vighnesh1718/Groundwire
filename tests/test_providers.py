@@ -1,3 +1,5 @@
+from groundwire.providers.brave import BraveProvider
+from groundwire.providers.dates import parse_published_date
 from groundwire.providers.exa import ExaProvider
 from groundwire.providers.google import GoogleProvider
 from groundwire.providers.tavily import TavilyProvider
@@ -92,3 +94,31 @@ def test_tavily_provider_parses_rfc_style_publication_date():
     )
     assert results[0].published_at.year == 2025
     assert results[0].published_at.month == 3
+
+
+def test_brave_provider_normalizes_results_and_handles_null_profile():
+    payload = {
+        "web": {
+            "results": [
+                {
+                    "title": "Brave result",
+                    "url": "https://example.com/brave",
+                    "description": "Concise description",
+                    "profile": None,
+                    "page_age": "2026-12-20T12:00:00Z",
+                },
+                {"title": "Missing URL"},
+            ]
+        }
+    }
+    results = BraveProvider.parse_results(payload, 5)
+    assert len(results) == 1
+    assert results[0].source == "example.com"
+    assert results[0].published_at is not None
+    assert results[0].published_at.year == 2026
+
+
+def test_parse_published_date_handles_whitespace_and_invalid():
+    assert parse_published_date("  2026-12-20  ").year == 2026
+    assert parse_published_date("   ") is None
+    assert parse_published_date("not-a-date") is None

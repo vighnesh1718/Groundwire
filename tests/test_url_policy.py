@@ -12,6 +12,7 @@ def test_normalize_url_rejects_unsafe_schemes_and_credentials():
     assert normalize_url("file:///etc/passwd") is None
     assert normalize_url("https://user:pass@example.com/") is None
     assert normalize_url("http://localhost/admin") is None
+    assert normalize_url("http://localhost./admin") is None
 
 
 def test_host_scope_does_not_match_lookalike_domains():

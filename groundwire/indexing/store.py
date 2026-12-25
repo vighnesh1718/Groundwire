@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Iterable
 
 import tantivy
 
 from groundwire.indexing.ranking import rank_candidates
+from groundwire.providers.dates import parse_published_date
 from groundwire.schemas import SearchResult
+
+_DEFAULT_QUERY_FIELDS = ["title", "body"]
+_DEFAULT_FIELD_BOOSTS = {"title": 3.0, "body": 1.0}
 
 
 class TantivyIndexStore:
-    """Persistent Tantivy index with exact-URL document replacement."""
+    """Persistent Tantivy index with exact-URL document replacement and batched commits."""
 
     def __init__(self, path: str | Path = "data/index", writer_heap_size: int = 15_000_000):
         self.path = Path(path)
@@ -31,13 +36,22 @@ class TantivyIndexStore:
 
         self.index.config_reader(reload_policy="OnCommit")
         self.writer_heap_size = max(3_000_000, int(writer_heap_size))
+        self._writer = None
+        self._pending_count = 0
 
-    def upsert_documents(self, documents: Iterable[dict]) -> int:
+    def _get_writer(self):
+        if self._writer is None:
+            self._writer = self.index.writer(heap_size=self.writer_heap_size, num_threads=1)
+        return self._writer
+
+    def upsert_documents(self, documents: Iterable[dict], *, commit: bool = True) -> int:
         batch = list(documents)
         if not batch:
+            if commit and self._pending_count > 0:
+                self.commit()
             return 0
 
-        writer = self.index.writer(heap_size=self.writer_heap_size, num_threads=1)
+        writer = self._get_writer()
         added = 0
         for item in batch:
             url = str(item.get("url") or "").strip()
@@ -64,20 +78,52 @@ class TantivyIndexStore:
             writer.add_document(doc)
             added += 1
 
-        writer.commit()
-        self.index.reload()
+        self._pending_count += added
+        if commit and self._pending_count > 0:
+            self.commit()
         return added
+
+    def commit(self) -> None:
+        """Commit any buffered document writes and reload the searcher."""
+        if self._writer is None:
+            return
+        try:
+            self._writer.commit()
+            self.index.reload()
+        finally:
+            self._writer = None
+            self._pending_count = 0
+
+    def _parse_query(self, clean_query: str):
+        try:
+            return self.index.parse_query(
+                clean_query,
+                _DEFAULT_QUERY_FIELDS,
+                field_boosts=_DEFAULT_FIELD_BOOSTS,
+            )
+        except ValueError:
+            tokens = re.findall(r"\w+", clean_query, flags=re.UNICODE)
+            if not tokens:
+                return None
+            safe_query = " ".join(tokens)
+            try:
+                return self.index.parse_query(
+                    safe_query,
+                    _DEFAULT_QUERY_FIELDS,
+                    field_boosts=_DEFAULT_FIELD_BOOSTS,
+                )
+            except ValueError:
+                return None
 
     def search(self, query: str, limit: int = 10) -> list[SearchResult]:
         clean_query = " ".join(query.split())
         if not clean_query:
             return []
 
-        parsed = self.index.parse_query(
-            clean_query,
-            ["title", "body"],
-            field_boosts={"title": 3.0, "body": 1.0},
-        )
+        parsed = self._parse_query(clean_query)
+        if parsed is None:
+            return []
+
         searcher = self.index.searcher()
         response = searcher.search(parsed, limit=max(limit * 5, limit))
         candidates = []
@@ -107,7 +153,7 @@ class TantivyIndexStore:
                 snippet=item["snippet"],
                 source=item["domain"],
                 rank=rank,
-                published_at=item["published_at"] or None,
+                published_at=parse_published_date(item["published_at"]),
                 score=item["score"],
             )
             for rank, item in enumerate(ranked, start=1)

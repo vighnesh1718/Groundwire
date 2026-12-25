@@ -4,6 +4,7 @@ import logging
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from groundwire import __version__
 from groundwire.cache import TTLCache
 from groundwire.config import settings
 from groundwire.local_search import LocalSearchProvider
@@ -49,10 +50,27 @@ def build_service():
     )
 
 
+def _enforce_access(http_request: Request, x_api_key: str | None) -> JSONResponse | None:
+    configured_key = settings.groundwire_api_key
+    if configured_key and (
+        not x_api_key or not hmac.compare_digest(x_api_key, configured_key)
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    client_key = http_request.client.host if http_request.client else "unknown"
+    allowed, retry_after = rate_limiter.allow(client_key)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Rate limit exceeded"},
+            headers={"Retry-After": str(retry_after)},
+        )
+    return None
+
+
 app = FastAPI(
     title="Groundwire",
     description="Independent web search engine with its own crawler, index, and ranking layer.",
-    version="0.3.0",
+    version=__version__,
 )
 service = build_service()
 rate_limiter = SlidingWindowRateLimiter(settings.groundwire_rate_limit_per_minute)
@@ -67,7 +85,13 @@ async def health():
 
 
 @app.get("/v1/index/stats")
-async def index_stats():
+async def index_stats(
+    http_request: Request,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    blocked = _enforce_access(http_request, x_api_key)
+    if blocked is not None:
+        return blocked
     if not hasattr(service.provider, "stats"):
         raise HTTPException(status_code=409, detail="The configured provider does not use the local index")
     return service.provider.stats()
@@ -79,19 +103,9 @@ async def search(
     http_request: Request,
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ):
-    configured_key = settings.groundwire_api_key
-    if configured_key and (
-        not x_api_key or not hmac.compare_digest(x_api_key, configured_key)
-    ):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
-    client_key = http_request.client.host if http_request.client else "unknown"
-    allowed, retry_after = rate_limiter.allow(client_key)
-    if not allowed:
-        return JSONResponse(
-            status_code=429,
-            content={"detail": "Rate limit exceeded"},
-            headers={"Retry-After": str(retry_after)},
-        )
+    blocked = _enforce_access(http_request, x_api_key)
+    if blocked is not None:
+        return blocked
     try:
         results, cached = await service.search(request.query, request.limit)
     except Exception as exc:

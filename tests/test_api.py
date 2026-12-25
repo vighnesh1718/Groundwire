@@ -1,21 +1,36 @@
+import pytest
 from fastapi.testclient import TestClient
 
-from groundwire import main
+from groundwire import __version__, main
+from groundwire.config import settings
 from groundwire.local_search import LocalSearchProvider
+from groundwire.providers.demo import DemoProvider
+from groundwire.rate_limit import SlidingWindowRateLimiter
 
 client = TestClient(main.app)
 
 
+@pytest.fixture(autouse=True)
+def isolate_api_state(tmp_path, monkeypatch):
+    provider = LocalSearchProvider(tmp_path / "test-index")
+    monkeypatch.setattr(main.service, "provider", provider)
+    main.service.cache.clear()
+    monkeypatch.setattr(settings, "groundwire_api_key", None)
+    monkeypatch.setattr(main, "rate_limiter", SlidingWindowRateLimiter(60))
+    return provider
+
+
 def test_health_reports_local_search_engine():
+    assert main.app.version == __version__
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
     assert response.json()["provider"] == "local"
+    assert response.json()["indexed_documents"] == 0
 
 
-def test_search_returns_results_and_citations(tmp_path, monkeypatch):
-    provider = LocalSearchProvider(tmp_path / "test-index")
-    provider.index.upsert_documents([{
+def test_search_returns_results_and_citations(isolate_api_state):
+    isolate_api_state.index.upsert_documents([{
         "url": "https://example.com/ollama",
         "title": "Ollama local model runner",
         "text": "Ollama lets developers run local language models on their own hardware.",
@@ -23,7 +38,6 @@ def test_search_returns_results_and_citations(tmp_path, monkeypatch):
         "domain": "example.com",
         "published_at": "",
     }])
-    monkeypatch.setattr(main.service, "provider", provider)
 
     response = client.post("/v1/search", json={"query": "Ollama local models", "limit": 5})
     assert response.status_code == 200
@@ -43,3 +57,54 @@ def test_index_stats_available():
     response = client.get("/v1/index/stats")
     assert response.status_code == 200
     assert "documents" in response.json()
+
+
+def test_index_stats_returns_409_for_non_local_provider(monkeypatch):
+    monkeypatch.setattr(main.service, "provider", DemoProvider())
+    response = client.get("/v1/index/stats")
+    assert response.status_code == 409
+
+
+def test_api_key_protects_search_and_stats(monkeypatch):
+    monkeypatch.setattr(settings, "groundwire_api_key", "secret-token")
+
+    assert client.post("/v1/search", json={"query": "test"}).status_code == 401
+    assert client.get("/v1/index/stats").status_code == 401
+    assert client.post(
+        "/v1/search",
+        json={"query": "test"},
+        headers={"X-API-Key": "wrong"},
+    ).status_code == 401
+
+    assert client.post(
+        "/v1/search",
+        json={"query": "test"},
+        headers={"X-API-Key": "secret-token"},
+    ).status_code == 200
+    assert client.get(
+        "/v1/index/stats",
+        headers={"X-API-Key": "secret-token"},
+    ).status_code == 200
+
+
+def test_rate_limit_applies_to_search_and_stats(monkeypatch):
+    monkeypatch.setattr(main, "rate_limiter", SlidingWindowRateLimiter(1))
+
+    first = client.get("/v1/index/stats")
+    assert first.status_code == 200
+
+    blocked = client.post("/v1/search", json={"query": "test"})
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 1
+
+
+def test_search_returns_502_when_provider_raises(monkeypatch):
+    class FailingProvider:
+        name = "failing"
+
+        async def search(self, query: str, limit: int):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(main.service, "provider", FailingProvider())
+    response = client.post("/v1/search", json={"query": "boom"})
+    assert response.status_code == 502

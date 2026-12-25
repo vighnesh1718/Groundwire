@@ -40,12 +40,15 @@ Tantivy is an indexing library, not a hosted search service. Groundwire owns the
 | URL normalization and content fingerprinting | Implemented |
 | Persistent SQLite crawl frontier | Implemented |
 | Persistent Tantivy inverted index | Implemented |
-| URL-based document replacement | Implemented |
-| BM25 retrieval with boosted title field | Implemented |
-| Groundwire first-pass ranking layer | Implemented |
-| CLI for crawl, search, and stats | Implemented |
-| FastAPI search and index stats endpoints | Implemented |
-| Distributed crawling, recrawl scheduler, link graph authority, semantic retrieval | Roadmap |
+| URL-based document replacement and batched commits | Implemented |
+| BM25 retrieval with boosted title field and lenient query fallback | Implemented |
+| Groundwire first-pass ranking layer and query-aware snippets | Implemented |
+| Conditional recrawling (`ETag` / `Last-Modified` / HTTP 304) | Implemented |
+| Canonical URL extraction and redirect frontier consolidation | Implemented |
+| Evaluation metrics helper (MRR and NDCG@k) | Implemented |
+| CLI for crawl, recrawl, search, and stats | Implemented |
+| FastAPI search and index stats endpoints (auth + rate limiting) | Implemented |
+| Distributed crawling, link graph authority, PDF indexing, semantic retrieval | Roadmap |
 
 This is an early search-engine implementation. It does not yet crawl the entire internet, execute JavaScript, index PDFs, calculate PageRank, or provide a distributed multi-node index.
 
@@ -163,6 +166,7 @@ groundwire crawl URL [URL ...] \
   --delay 2 \
   --timeout 15 \
   --max-bytes 2000000 \
+  --commit-every 25 \
   --index-path data/index \
   --state-path data/crawl.sqlite3
 ~~~
@@ -173,10 +177,12 @@ Options:
 - `--delay`: minimum seconds between requests to the same host.
 - `--timeout`: per-request timeout in seconds.
 - `--max-bytes`: maximum decoded response size for one page.
+- `--commit-every`: number of indexed pages buffered before committing and reloading Tantivy.
+- `--recrawl`: re-queue completed URLs and send stored `If-None-Match` / `If-Modified-Since` headers.
 - `--exact-hosts-only`: do not follow links to subdomains.
 - `--index-path` and `--state-path`: persistent index and frontier locations.
 
-The crawl frontier is persistent. URLs already marked as completed are not automatically revisited by a later command yet; a freshness-aware recrawl scheduler is planned.
+The crawl frontier is persistent. Pass `--recrawl` to re-check previously completed URLs using conditional HTTP requests (`ETag` / `Last-Modified` / HTTP `304 Not Modified`).
 
 ### Search
 
@@ -202,7 +208,7 @@ Returns process health, the active backend, and (for the local backend) the inde
 
 ### `GET /v1/index/stats`
 
-Returns local index statistics, including the document count, segment count, and index path. Returns HTTP 409 when an external fallback provider is selected.
+Returns local index statistics, including the document count, segment count, and index path. Uses the same optional `X-API-Key` check and rate limit as `/v1/search`. Returns HTTP 409 when an external fallback provider is selected.
 
 ### `POST /v1/search`
 
@@ -328,10 +334,12 @@ CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and sco
 - [x] CLI, API, stats, and Docker data persistence
 
 ### Phase 2 — Better search quality and recrawling
-- [ ] Scheduled recrawling using HTTP ETag and Last-Modified
-- [ ] Canonical URL and redirect consolidation
+- [x] Conditional recrawling using HTTP ETag and Last-Modified (`--recrawl`)
+- [x] Canonical URL discovery and redirect frontier consolidation
+- [x] Query-aware passage snippets and lenient query-syntax fallback
+- [x] Evaluation metric helpers for NDCG@k and MRR (`groundwire.indexing.evaluation`)
+- [ ] Labeled search evaluation dataset and automated benchmark CLI
 - [ ] Better language detection and language-specific analysis
-- [ ] Search evaluation dataset with NDCG@10 and MRR
 - [ ] Ranking experiments and query suggestions
 - [ ] PDF and structured-document indexing
 

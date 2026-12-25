@@ -45,15 +45,29 @@ def extract_page(html: str, url: str) -> dict | None:
         if og_description:
             description = str(og_description.get("content", "")).strip()
 
+    canonical_url = ""
+    for link_tag in soup.find_all("link", href=True):
+        rel_values = link_tag.get("rel") or []
+        if isinstance(rel_values, str):
+            rel_values = [rel_values]
+        if any(str(rel).casefold() == "canonical" for rel in rel_values):
+            candidate = urljoin(url, str(link_tag.get("href", "")).strip())
+            if candidate.startswith(("http://", "https://")):
+                canonical_url = candidate
+                break
+
     content_hash = hashlib.sha256(text.casefold().encode("utf-8")).hexdigest()
-    links = []
+    links: list[str] = []
+    seen_links: set[str] = set()
     for anchor in soup.find_all("a", href=True):
-        candidate = urljoin(url, str(anchor.get("href", "")))
-        if candidate.startswith(("http://", "https://")):
+        candidate = urljoin(url, str(anchor.get("href", "")).strip())
+        if candidate.startswith(("http://", "https://")) and candidate not in seen_links:
+            seen_links.add(candidate)
             links.append(candidate)
 
     return {
         "url": url,
+        "canonical_url": canonical_url,
         "title": title[:500],
         "text": text[:1_000_000],
         "description": description[:2000],
