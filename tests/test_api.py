@@ -17,6 +17,8 @@ def test_search_demo_provider():
     assert payload["provider"] == "demo"
     assert len(payload["results"]) == 2
     assert payload["results"][0]["rank"] == 1
+    assert payload["citations"][0]["id"] == "[1]"
+    assert payload["citations"][0]["url"] == payload["results"][0]["url"]
 
 
 def test_search_rejects_empty_query():

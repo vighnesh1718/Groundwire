@@ -73,3 +73,22 @@ def test_exa_provider_normalizes_highlights_and_publication_date():
     assert results[0].snippet == "First useful passage. Second passage."
     assert results[0].published_at is not None
     assert results[0].source == "example.com"
+
+
+
+def test_tavily_provider_parses_rfc_style_publication_date():
+    results = TavilyProvider.parse_results(
+        {
+            "results": [
+                {
+                    "title": "Dated result",
+                    "url": "https://example.com/date",
+                    "content": "A dated result",
+                    "published_date": "Tue, 11 Mar 2025 17:00:00 GMT",
+                }
+            ]
+        },
+        1,
+    )
+    assert results[0].published_at.year == 2025
+    assert results[0].published_at.month == 3

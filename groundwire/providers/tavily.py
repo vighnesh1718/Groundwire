@@ -47,6 +47,7 @@ class TavilyProvider:
             "search_depth": "basic",
             "max_results": min(limit, 20),
             "include_answer": False,
+            "include_published_date": True,
             "include_raw_content": False,
         }
         async with httpx.AsyncClient(timeout=self.timeout) as client:

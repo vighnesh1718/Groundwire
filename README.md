@@ -187,7 +187,7 @@ The adapter uses Exa's Search API with the automatic search mode and relevance-f
 
 | Variable | Default | Purpose |
 |---|---:|---|
-| `GROUNDWIRE_PROVIDER` | `demo` | `demo`, `brave`, `google`, or `tavily` |
+| `GROUNDWIRE_PROVIDER` | `demo` | `demo`, `brave`, `exa`, `google` (legacy), or `tavily` |
 | `GROUNDWIRE_CACHE_TTL` | `60` | Cache lifetime in seconds; `0` disables useful cache hits |
 | `GROUNDWIRE_CACHE_MAX_ITEMS` | `256` | Maximum cached queries per process |
 | `GROUNDWIRE_REQUEST_TIMEOUT` | `15` | Outbound provider timeout in seconds |
@@ -197,6 +197,7 @@ The adapter uses Exa's Search API with the automatic search mode and relevance-f
 | `GOOGLE_API_KEY` | empty | Google Custom Search credential |
 | `GOOGLE_CSE_ID` | empty | Google search engine ID |
 | `TAVILY_API_KEY` | empty | Tavily credential |
+| `EXA_API_KEY` | empty | Exa credential |
 
 Never commit `.env` or include provider keys in issues. `.env.example` contains placeholders only.
 
