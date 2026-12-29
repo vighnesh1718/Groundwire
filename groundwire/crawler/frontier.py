@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from groundwire.crawler.backend import partition_host
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -137,13 +139,35 @@ class SQLiteFrontier:
         self.connection.commit()
         return row["url"], int(row["depth"])
 
-    def next_url_interleaved(self, last_hosts: list[str] | None = None) -> tuple[str, int] | None:
-        """Select the next queued URL, preferring lowest depth and hosts not just fetched."""
+    def next_url_interleaved(
+        self,
+        last_hosts: list[str] | None = None,
+        *,
+        partition_index: int | None = None,
+        num_partitions: int | None = None,
+    ) -> tuple[str, int] | None:
+        """Select the next queued URL, preferring lowest depth, host interleaving, and optional partition."""
+        use_partition = (
+            partition_index is not None
+            and num_partitions is not None
+            and int(num_partitions) > 1
+        )
+        scan_limit = 512 if use_partition else 64
         rows = self.connection.execute(
-            "SELECT url, depth, rowid FROM frontier WHERE status='queued' ORDER BY depth ASC, rowid ASC LIMIT 64"
+            "SELECT url, depth, rowid FROM frontier WHERE status='queued' ORDER BY depth ASC, rowid ASC LIMIT ?",
+            (scan_limit,),
         ).fetchall()
         if not rows:
             return None
+
+        if use_partition:
+            target_partition = int(partition_index) % int(num_partitions)
+            rows = [
+                row for row in rows
+                if partition_host(urlsplit(row["url"]).hostname or "", int(num_partitions)) == target_partition
+            ]
+            if not rows:
+                return None
 
         recent = set(last_hosts or [])
         chosen = rows[0]

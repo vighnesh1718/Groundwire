@@ -36,6 +36,9 @@ def build_service():
     if provider_name == "local":
         provider = LocalSearchProvider(
             settings.groundwire_index_path,
+            num_shards=settings.groundwire_index_shards,
+            stem_language=settings.groundwire_stem_language,
+            enable_proximity_rerank=settings.groundwire_proximity_rerank,
             state_path=settings.groundwire_crawl_db_path,
             embed_db_path=settings.groundwire_embed_db_path,
             embed_model=settings.groundwire_embed_model,

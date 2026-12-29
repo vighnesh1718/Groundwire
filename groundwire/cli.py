@@ -13,6 +13,7 @@ from groundwire.crawler.engine import CrawlConfig, Crawler
 from groundwire.crawler.frontier import SQLiteFrontier
 from groundwire.indexing.evaluation import evaluate_search, load_eval_cases
 from groundwire.indexing.hybrid import EmbeddingStore, OllamaEmbedder
+from groundwire.indexing.sharded import ShardedIndexStore
 from groundwire.indexing.store import TantivyIndexStore
 from groundwire.local_search import LocalSearchProvider
 from groundwire.mcp_server import GroundwireMCPServer
@@ -41,6 +42,10 @@ def _parser() -> argparse.ArgumentParser:
     crawl.add_argument("--max-sitemaps", type=int, default=10)
     crawl.add_argument("--max-retries", type=int, default=2, help="Retries with exponential backoff for transient HTTP/network errors")
     crawl.add_argument("--retry-dead", action="store_true", help="Re-queue previously dead-lettered URLs")
+    crawl.add_argument("--shards", type=int, default=settings.groundwire_index_shards, help="Number of Tantivy index shards")
+    crawl.add_argument("--stem-language", default=settings.groundwire_stem_language, help="Optional Tantivy stemmer language for new indexes (e.g. en, es, fr)")
+    crawl.add_argument("--worker-id", type=int, default=0, help="Host-partition worker ID (0..num-workers-1)")
+    crawl.add_argument("--num-workers", type=int, default=1, help="Total partitioned crawl workers")
     crawl.add_argument("--index-path", default=settings.groundwire_index_path)
     crawl.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
 
@@ -85,6 +90,7 @@ def _parser() -> argparse.ArgumentParser:
     suggest.add_argument("--index-path", default=settings.groundwire_index_path)
 
     optimize = commands.add_parser("optimize", help="Merge Tantivy segments and garbage-collect obsolete index files")
+    optimize.add_argument("--shards", type=int, default=settings.groundwire_index_shards)
     optimize.add_argument("--index-path", default=settings.groundwire_index_path)
 
     dead = commands.add_parser("dead-letters", help="List URLs that exhausted crawler retries")
@@ -95,7 +101,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 async def _run_crawl(args) -> None:
-    index = TantivyIndexStore(args.index_path)
+    if args.shards > 1:
+        index = ShardedIndexStore(args.index_path, num_shards=args.shards, stem_language=args.stem_language)
+    else:
+        index = TantivyIndexStore(args.index_path, stem_language=args.stem_language)
     frontier = SQLiteFrontier(args.state_path)
     config = CrawlConfig(
         max_pages=max(1, args.max_pages),
@@ -113,6 +122,8 @@ async def _run_crawl(args) -> None:
         max_sitemaps=max(1, args.max_sitemaps),
         max_retries=max(0, args.max_retries),
         retry_dead=args.retry_dead,
+        worker_id=max(0, args.worker_id),
+        num_workers=max(1, args.num_workers),
     )
     try:
         crawler = Crawler(index, frontier, config)
@@ -236,7 +247,11 @@ def main() -> None:
         provider = LocalSearchProvider(args.index_path)
         print(json.dumps(provider.suggest(" ".join(args.prefix), limit=max(1, min(args.limit, 20))), indent=2))
     elif args.command == "optimize":
-        store = TantivyIndexStore(args.index_path)
+        store = (
+            ShardedIndexStore(args.index_path, num_shards=args.shards)
+            if args.shards > 1
+            else TantivyIndexStore(args.index_path)
+        )
         print(json.dumps(store.optimize(), indent=2))
     elif args.command == "dead-letters":
         frontier = SQLiteFrontier(args.state_path)

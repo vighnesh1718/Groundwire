@@ -96,6 +96,19 @@ def detect_language(text: str) -> str:
     return "en" if best_hits >= 1 and best_lang == "en" else "unknown"
 
 
+_SUPPORTED_TANTIVY_STEMMERS = {
+    "en", "es", "fr", "de", "pt", "it", "ru", "nl", "sv", "fi", "da", "no",
+}
+
+
+def stemmer_tokenizer_for_language(language: str | None) -> str:
+    """Return a built-in Tantivy stemmer tokenizer name when supported, else 'default'."""
+    code = (language or "").strip().casefold()
+    if code in _SUPPORTED_TANTIVY_STEMMERS:
+        return f"{code}_stem"
+    return "default"
+
+
 def query_wants_freshness(query: str) -> bool:
     """Return True when the query signals recency intent (e.g., 'latest', 'news', '2026')."""
     if not query or not query.strip():

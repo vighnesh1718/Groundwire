@@ -7,6 +7,7 @@ from typing import Iterable
 
 import tantivy
 
+from groundwire.indexing.language import stemmer_tokenizer_for_language
 from groundwire.indexing.passages import extract_best_passages
 from groundwire.indexing.ranking import rank_candidates
 from groundwire.providers.dates import parse_published_date
@@ -19,17 +20,25 @@ _DEFAULT_FIELD_BOOSTS = {"title": 3.0, "body": 1.0}
 class TantivyIndexStore:
     """Persistent Tantivy index with exact-URL replacement, batched commits, fuzzy fallback, and suggestions."""
 
-    def __init__(self, path: str | Path = "data/index", writer_heap_size: int = 15_000_000):
+    def __init__(
+        self,
+        path: str | Path = "data/index",
+        writer_heap_size: int = 15_000_000,
+        *,
+        stem_language: str | None = None,
+    ):
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
+        self.stem_language = stem_language
         if (self.path / "meta.json").exists():
             self.index = tantivy.Index.open(str(self.path))
         else:
+            tokenizer = stemmer_tokenizer_for_language(stem_language)
             builder = tantivy.SchemaBuilder()
             builder.add_text_field("url", stored=True, tokenizer_name="raw")
-            builder.add_text_field("title", stored=True)
-            builder.add_text_field("body", stored=True)
-            builder.add_text_field("description", stored=True)
+            builder.add_text_field("title", stored=True, tokenizer_name=tokenizer)
+            builder.add_text_field("body", stored=True, tokenizer_name=tokenizer)
+            builder.add_text_field("description", stored=True, tokenizer_name=tokenizer)
             builder.add_text_field("domain", stored=True, tokenizer_name="raw")
             builder.add_text_field("published_at", stored=True, tokenizer_name="raw")
             builder.add_text_field("fetched_at", stored=True, tokenizer_name="raw")
@@ -244,13 +253,11 @@ class TantivyIndexStore:
             })
         return candidates
 
-    def _retrieve_ranked_candidates(
+    def retrieve_raw_candidates(
         self,
         query: str,
-        limit: int,
+        pool: int,
         *,
-        authority_scores: dict[str, float] | None = None,
-        language: str | None = None,
         fuzzy_fallback: bool = True,
     ) -> tuple[str, list[dict]]:
         clean_query = " ".join(query.split())
@@ -262,16 +269,30 @@ class TantivyIndexStore:
             return clean_query, []
 
         searcher = self.index.searcher()
-        pool = max(limit * 8, 40) if language else max(limit * 5, limit)
-        response = searcher.search(parsed, limit=pool)
-        hits = response.hits
-
+        hits = searcher.search(parsed, limit=max(1, pool)).hits
         if not hits and fuzzy_fallback:
             fuzzy_query = self._build_fuzzy_query(clean_query)
             if fuzzy_query is not None:
-                hits = searcher.search(fuzzy_query, limit=pool).hits
+                hits = searcher.search(fuzzy_query, limit=max(1, pool)).hits
+        return clean_query, self._collect_hits(searcher, hits)
 
-        candidates = self._collect_hits(searcher, hits)
+    def _retrieve_ranked_candidates(
+        self,
+        query: str,
+        limit: int,
+        *,
+        authority_scores: dict[str, float] | None = None,
+        language: str | None = None,
+        fuzzy_fallback: bool = True,
+    ) -> tuple[str, list[dict]]:
+        pool = max(limit * 8, 40) if language else max(limit * 5, limit)
+        clean_query, candidates = self.retrieve_raw_candidates(
+            query,
+            pool,
+            fuzzy_fallback=fuzzy_fallback,
+        )
+        if not candidates:
+            return clean_query, []
         return clean_query, rank_candidates(
             clean_query,
             candidates,

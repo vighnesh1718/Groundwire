@@ -7,6 +7,9 @@ class Settings(BaseSettings):
 
     groundwire_provider: str = Field(default="local", alias="GROUNDWIRE_PROVIDER")
     groundwire_index_path: str = Field(default="data/index", alias="GROUNDWIRE_INDEX_PATH")
+    groundwire_index_shards: int = Field(default=1, ge=1, le=64, alias="GROUNDWIRE_INDEX_SHARDS")
+    groundwire_stem_language: str | None = Field(default=None, alias="GROUNDWIRE_STEM_LANGUAGE")
+    groundwire_proximity_rerank: bool = Field(default=False, alias="GROUNDWIRE_PROXIMITY_RERANK")
     groundwire_crawl_db_path: str = Field(default="data/crawl.sqlite3", alias="GROUNDWIRE_CRAWL_DB_PATH")
     groundwire_embed_db_path: str = Field(default="data/embeddings.sqlite3", alias="GROUNDWIRE_EMBED_DB_PATH")
     groundwire_embed_model: str | None = Field(default=None, alias="GROUNDWIRE_EMBED_MODEL")

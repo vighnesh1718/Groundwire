@@ -40,6 +40,8 @@ class CrawlConfig:
     max_retries: int = 2
     retry_backoff_seconds: float = 0.5
     retry_dead: bool = False
+    worker_id: int = 0
+    num_workers: int = 1
 
 
 @dataclass
@@ -294,7 +296,11 @@ class Crawler:
         async def worker(client: httpx.AsyncClient) -> None:
             nonlocal fetched, indexed, duplicates, skipped, not_modified, dead_letters
             while fetched < self.config.max_pages:
-                item = self.frontier.next_url_interleaved(list(recent_hosts))
+                item = self.frontier.next_url_interleaved(
+                    list(recent_hosts),
+                    partition_index=self.config.worker_id if self.config.num_workers > 1 else None,
+                    num_partitions=self.config.num_workers if self.config.num_workers > 1 else None,
+                )
                 if item is None:
                     break
                 url, depth = item

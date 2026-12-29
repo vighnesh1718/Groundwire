@@ -40,15 +40,17 @@ Tantivy is an indexing library, not a hosted search service. Groundwire owns the
 | URL normalization and content fingerprinting | Implemented |
 | Persistent SQLite crawl frontier and link graph | Implemented |
 | PageRank authority scoring blended into ranking | Implemented |
-| Persistent Tantivy inverted index | Implemented |
+| Persistent Tantivy inverted index (single or sharded, optional stemmers) | Implemented |
 | URL-based document replacement and batched commits | Implemented |
 | BM25 retrieval with boosted title field and lenient query fallback | Implemented |
 | Groundwire ranking layer, query-aware snippets, typo fallback, and freshness routing | Implemented |
+| Optional proximity & Ollama embedding second-stage rerankers | Implemented |
 | Query autocomplete suggestions (`GET /v1/suggest`) and "did you mean" hints | Implemented |
 | Zero-dependency language detection and `language` / `--lang` filtering | Implemented |
 | Built-in local web search UI (`GET /`) | Implemented |
 | Prometheus-format metrics endpoint (`GET /metrics`) | Implemented |
 | Crawler exponential backoff retries and dead-letter queue (`groundwire dead-letters`) | Implemented |
+| Pluggable `FrontierBackend` protocol and host-partitioned worker mode | Implemented |
 | Tantivy index maintenance / compaction (`groundwire optimize`) | Implemented |
 | Passage-level retrieval with token-budget control (`/v1/search/passages`) | Implemented |
 | Built-in stdio MCP server (`groundwire mcp`) | Implemented |
@@ -56,11 +58,11 @@ Tantivy is an indexing library, not a hosted search service. Groundwire owns the
 | Conditional recrawling (`ETag` / `Last-Modified` / HTTP 304) and adaptive scheduling | Implemented |
 | Canonical URL extraction and redirect frontier consolidation | Implemented |
 | Curated evaluation dataset, benchmark CLI (`groundwire eval`), and CI regression test | Implemented |
-| CLI for crawl, recrawl, search, passages, embed, eval, mcp, and stats | Implemented |
-| FastAPI search, passage, and index stats endpoints (auth + rate limiting) | Implemented |
-| Distributed crawling, distributed index sharding, learned-to-rank | Roadmap |
+| CLI for crawl, recrawl, search, passages, suggest, embed, eval, optimize, dead-letters, mcp, and stats | Implemented |
+| FastAPI search, passage, suggest, metrics, and index stats endpoints (auth + rate limiting) | Implemented |
+| Redis/Postgres frontier adapters, cross-node replication, JS rendering | Roadmap |
 
-This is an early search-engine implementation. It does not yet crawl the entire internet, execute JavaScript, or provide a distributed multi-node index.
+This is an early search-engine implementation. It does not yet crawl the entire internet, execute JavaScript, or ship a pre-built multi-node cluster runtime.
 
 ## What's new
 
@@ -72,6 +74,9 @@ Major capabilities in Groundwire's core engine:
 - **Curated eval dataset & CI regression test:** Ships `examples/eval_corpus.jsonl` and `examples/eval_queries.jsonl` tested automatically in CI (`MRR >= 0.85`, `NDCG@5 >= 0.85`) and runnable via `groundwire eval --corpus`.
 - **Typo tolerance & query suggestions:** Automatic fuzzy-term fallback when exact searches return no hits, `did_you_mean` spelling hints on `/v1/search`, autocomplete via `GET /v1/suggest` (`groundwire suggest`), and datalist/click-to-retry support in the web UI.
 - **Observability, retries & maintenance:** Prometheus text-format `GET /metrics`, transient `429`/`5xx`/timeout retries with exponential backoff and `Retry-After` support, SQLite dead-letter tracking (`groundwire dead-letters`, `--retry-dead`), and `groundwire optimize` to merge Tantivy segments and garbage-collect obsolete files.
+- **Sharded Tantivy indexing (`--shards`):** `ShardedIndexStore` deterministically routes URLs by SHA-256 across `shard_0..shard_{N-1}` with global BM25 scatter/gather normalization, O(1) shard lookups, cross-shard suggestions, and multi-shard compaction.
+- **Partitioned worker contract (`FrontierBackend`):** Formal pluggable frontier protocol plus deterministic host partitioning (`--worker-id` / `--num-workers`) so multiple workers crawl disjoint hosts politely.
+- **Language-aware stemming & second-stage rerankers:** Optional Tantivy built-in stemmers (`--stem-language` for `en`, `es`, `fr`, `de`, `pt`, `it`, `ru`, `nl`, `sv`, `fi`, `da`, `no`), zero-dependency `TermProximityReranker` (`GROUNDWIRE_PROXIMITY_RERANK=true`), and optional async `OllamaEmbeddingReranker`.
 - **Passage-level retrieval (`/v1/search/passages`, `groundwire search --passages`):** Returns overlapping grounded chunks scored against the query with `max_chars`, `max_per_doc`, and approximate `token_budget` controls.
 - **Sitemap discovery (`--use-sitemaps`):** Reads `Sitemap:` directives from `robots.txt` (or `/sitemap.xml`), safely expands `<sitemapindex>` files while rejecting XML entities/DOCTYPEs, and filters to allowed hosts.
 - **Multi-format content extraction:** Indexes HTML (Trafilatura + BeautifulSoup), Markdown (preserving `#` headings and links), plain text, and optional PDFs (`pip install -e ".[pdf]"`).
@@ -199,6 +204,8 @@ groundwire crawl URL [URL ...] \
   --commit-every 25 \
   --concurrency 1 \
   --use-sitemaps \
+  --max-retries 2 \
+  --shards 1 \
   --index-path data/index \
   --state-path data/crawl.sqlite3
 ~~~
@@ -214,6 +221,9 @@ Options:
 - `--use-sitemaps`: discover URLs from `robots.txt` `Sitemap:` directives or `/sitemap.xml` (up to `--max-sitemaps`).
 - `--recrawl`: re-queue all completed URLs and send stored `If-None-Match` / `If-Modified-Since` headers.
 - `--recrawl-due`: re-queue only completed URLs whose adaptive `next_recrawl_at` time has elapsed.
+- `--max-retries` / `--retry-dead`: retry transient HTTP/network failures with exponential backoff and re-queue dead-lettered URLs.
+- `--shards` / `--stem-language`: split a new index across `N` Tantivy shards and optionally pick a built-in Tantivy stemmer (e.g., `en`, `es`, `fr`).
+- `--worker-id` / `--num-workers`: partition queued hosts across multiple worker processes.
 - `--exact-hosts-only`: do not follow links to subdomains.
 - `--index-path` and `--state-path`: persistent index and frontier locations.
 
@@ -366,6 +376,9 @@ Both locations can be changed using environment variables or CLI options. The `d
 |---|---|---|
 | `GROUNDWIRE_PROVIDER` | `local` | `local` (default), `demo`, `brave`, `exa`, `google` (legacy), or `tavily` |
 | `GROUNDWIRE_INDEX_PATH` | `data/index` | Local Tantivy index directory |
+| `GROUNDWIRE_INDEX_SHARDS` | `1` | Number of Tantivy shards (`>1` enables `ShardedIndexStore`) |
+| `GROUNDWIRE_STEM_LANGUAGE` | empty | Optional Tantivy stemmer language for newly created indexes (e.g. `en`, `es`, `fr`) |
+| `GROUNDWIRE_PROXIMITY_RERANK` | `false` | Enable zero-dep `TermProximityReranker` second-stage reranking |
 | `GROUNDWIRE_CRAWL_DB_PATH` | `data/crawl.sqlite3` | SQLite frontier, link graph, and authority database |
 | `GROUNDWIRE_EMBED_DB_PATH` | `data/embeddings.sqlite3` | Optional SQLite store for float32 document embeddings |
 | `GROUNDWIRE_EMBED_MODEL` | empty | Optional Ollama embedding model to enable hybrid RRF search |
@@ -410,7 +423,7 @@ pip install -e ".[dev]"
 pytest -q
 ~~~
 
-CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and scope checks, HTML/Markdown/canonical extraction, sitemap parsing and index expansion, SQLite frontier/link graph/PageRank/recrawl scheduling, mocked crawling (robots, redirects, malformed headers, size caps, conditional recrawling, sitemaps, concurrency), ranking and snippets, passage-level retrieval, hybrid RRF embedding search and fallback, stdio MCP server round-trips, evaluation metrics and JSONL loading, index batching and query parsing, service caching, provider adapters, and API auth/rate-limit/error paths. CI does not crawl live sites or verify real DNS behavior. Run a small crawl against a site you control before a production deployment.
+CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and scope checks, HTML/Markdown/canonical extraction, sitemap parsing and index expansion, SQLite frontier/link graph/PageRank/recrawl scheduling/retries/dead letters/partitioning, `FrontierBackend` protocol compliance, mocked crawling (robots, redirects, malformed headers, size caps, conditional recrawling, sitemaps, concurrency, transient `503` retries), ranking/snippets/freshness routing/language detection/stemming/proximity & embedding rerankers, typo tolerance and autocomplete suggestions, passage-level retrieval, hybrid RRF embedding search and fallback, sharded Tantivy scatter/gather indexing, stdio MCP server round-trips, curated benchmark evaluation (`MRR`/`NDCG@5`), index batching/optimization, service caching, `/metrics`, web UI serving, provider adapters, and API auth/rate-limit/error paths. CI does not crawl live sites or verify real DNS behavior. Run a small crawl against a site you control before a production deployment.
 
 ## Roadmap
 
@@ -435,17 +448,17 @@ CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and sco
 - [x] Markdown, plain text, and optional PDF (`groundwire-search[pdf]`) extraction
 - [x] Curated public search evaluation dataset and CI regression test
 - [x] Language detection and `--lang` / `language` filtering
-- [ ] Language-specific stemming/tokenization analyzers
+- [x] Language-specific stemming/tokenization analyzers (opt-in Tantivy stemmers via `--stem-language`)
 - [x] Ranking experiments and query suggestions (fuzzy fallback, `did_you_mean`, `/v1/suggest`)
 
 ### Phase 3 — Link graph and scale
 - [x] Link graph storage and PageRank authority signals in SQLite
 - [x] Concurrent host-interleaved async crawler (`--concurrency`)
-- [ ] Distributed crawl workers and partitioned frontier
-- [ ] Shared index strategy and replication
+- [x] Pluggable `FrontierBackend` protocol and host-partitioned worker mode (`--worker-id` / `--num-workers`)
+- [x] Sharded Tantivy index store with global BM25 scatter/gather (`--shards`)
 - [x] Queue retry/backoff and dead-letter handling (single-node SQLite)
 - [x] Metrics (`/metrics`) and index maintenance (`groundwire optimize`)
-- [ ] Distributed queue backends, tracing, and crawl dashboards
+- [ ] Redis/Postgres frontier adapters, cross-node replication, tracing, and crawl dashboards
 
 ### Phase 4 — AI-native retrieval
 - [x] Optional hybrid lexical + Ollama semantic retrieval via Reciprocal Rank Fusion (RRF)
@@ -453,7 +466,8 @@ CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and sco
 - [x] Built-in stdio MCP server (`groundwire mcp`)
 - [x] Ollama tool integration for the local search engine (`examples/ollama_tool_search.py`)
 - [x] Freshness-aware query routing
-- [ ] Cross-encoder reranking and optional HNSW/vector index backend
+- [x] Pluggable second-stage rerankers (`TermProximityReranker` and `OllamaEmbeddingReranker`)
+- [ ] Optional HNSW/vector index backend and learned-to-rank models
 
 ## Contributing
 
