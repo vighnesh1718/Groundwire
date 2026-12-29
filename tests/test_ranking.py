@@ -53,3 +53,29 @@ def test_ranking_collapses_phrase_whitespace_and_guards_empty_query():
 
     empty = rank_candidates("   ", [candidate])
     assert empty[0]["ranking_signals"]["title_phrase"] == 0.0
+
+
+def test_ranking_uses_authority_scores_when_present():
+    candidates = [
+        {
+            "url": "https://example.com/low-auth",
+            "title": "Search engine guide",
+            "text": "Detailed guide about search engines. " * 20,
+            "bm25_score": 10.0,
+            "published_at": "",
+        },
+        {
+            "url": "https://example.com/high-auth",
+            "title": "Search engine guide",
+            "text": "Detailed guide about search engines. " * 20,
+            "bm25_score": 9.5,
+            "published_at": "",
+        },
+    ]
+    ranked = rank_candidates(
+        "search engine guide",
+        candidates,
+        authority_scores={"https://example.com/high-auth": 1.0, "https://example.com/low-auth": 0.05},
+    )
+    assert ranked[0]["url"] == "https://example.com/high-auth"
+    assert ranked[0]["ranking_signals"]["authority"] == 1.0

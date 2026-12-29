@@ -1,16 +1,81 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import logging
+import re
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 from urllib.parse import urljoin, urlsplit
 
 import trafilatura
 from bs4 import BeautifulSoup
 
+logger = logging.getLogger("groundwire.extractor")
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
+_MARKDOWN_HEADING_RE = re.compile(r"^#\s+(.+)$", flags=re.MULTILINE)
+
+
+def pdf_support_available() -> bool:
+    """Return True when the optional pypdf dependency is installed."""
+    try:
+        import pypdf  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def classify_content_type(content_type: str, url: str = "") -> str | None:
+    """Map an HTTP Content-Type (and optional URL suffix) to a supported extractor kind."""
+    mime = (content_type or "").split(";", 1)[0].strip().casefold()
+    if mime in {"text/html", "application/xhtml+xml"}:
+        return "html"
+    if mime in {"text/markdown", "text/x-markdown"}:
+        return "markdown"
+    if mime == "text/plain":
+        path = urlsplit(url).path.casefold()
+        return "markdown" if path.endswith((".md", ".markdown")) else "text"
+    if mime == "application/pdf":
+        return "pdf" if pdf_support_available() else None
+    return None
+
+
+def _fallback_title(url: str) -> str:
+    parts = urlsplit(url)
+    name = PurePosixPath(parts.path).name
+    if name:
+        return name.replace("-", " ").replace("_", " ").strip()
+    return parts.hostname or url
+
+
+def _build_document(
+    url: str,
+    title: str,
+    text: str,
+    *,
+    canonical_url: str = "",
+    description: str = "",
+    published_at: str = "",
+    links: list[str] | None = None,
+) -> dict:
+    content_hash = hashlib.sha256(text.casefold().encode("utf-8")).hexdigest()
+    return {
+        "url": url,
+        "canonical_url": canonical_url,
+        "title": (title or _fallback_title(url))[:500],
+        "text": text[:1_000_000],
+        "description": description[:2000],
+        "domain": (urlsplit(url).hostname or "").lower(),
+        "published_at": published_at,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "content_hash": content_hash,
+        "links": links or [],
+    }
+
 
 def extract_page(html: str, url: str) -> dict | None:
-    """Extract main article text, metadata, and outgoing HTML links."""
+    """Extract main article text, metadata, canonical URL, and outgoing HTML links."""
     try:
         extracted_json = trafilatura.extract(
             html,
@@ -56,7 +121,6 @@ def extract_page(html: str, url: str) -> dict | None:
                 canonical_url = candidate
                 break
 
-    content_hash = hashlib.sha256(text.casefold().encode("utf-8")).hexdigest()
     links: list[str] = []
     seen_links: set[str] = set()
     for anchor in soup.find_all("a", href=True):
@@ -65,15 +129,72 @@ def extract_page(html: str, url: str) -> dict | None:
             seen_links.add(candidate)
             links.append(candidate)
 
-    return {
-        "url": url,
-        "canonical_url": canonical_url,
-        "title": title[:500],
-        "text": text[:1_000_000],
-        "description": description[:2000],
-        "domain": (urlsplit(url).hostname or "").lower(),
-        "published_at": extracted.get("date") or "",
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
-        "content_hash": content_hash,
-        "links": links,
-    }
+    return _build_document(
+        url,
+        title,
+        text,
+        canonical_url=canonical_url,
+        description=description,
+        published_at=extracted.get("date") or "",
+        links=links,
+    )
+
+
+def extract_text_document(raw_text: str, url: str, *, is_markdown: bool = False) -> dict | None:
+    """Extract searchable text, title, and (for Markdown) outgoing HTTP(S) links."""
+    if not raw_text:
+        return None
+    title = ""
+    links: list[str] = []
+    if is_markdown:
+        heading = _MARKDOWN_HEADING_RE.search(raw_text)
+        if heading:
+            title = heading.group(1).strip()
+        seen: set[str] = set()
+        for match in _MARKDOWN_LINK_RE.finditer(raw_text):
+            target = urljoin(url, match.group(1).strip())
+            if target.startswith(("http://", "https://")) and target not in seen:
+                seen.add(target)
+                links.append(target)
+
+    text = " ".join(raw_text.split())
+    if len(text) < 80:
+        return None
+
+    if not title:
+        for line in raw_text.splitlines():
+            clean = line.strip()
+            if clean:
+                if len(clean) <= 120:
+                    title = clean.lstrip("#").strip()
+                break
+
+    return _build_document(url, title, text, links=links)
+
+
+def extract_pdf_bytes(data: bytes, url: str) -> dict | None:
+    """Extract text and title metadata from PDF bytes when pypdf is installed."""
+    if not data:
+        return None
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        logger.debug("Skipping PDF extraction because optional dependency 'pypdf' is not installed")
+        return None
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        metadata = reader.metadata
+        title = str(metadata.title).strip() if metadata and metadata.title else ""
+        parts = []
+        for page in reader.pages:
+            extracted = page.extract_text() or ""
+            if extracted.strip():
+                parts.append(extracted)
+    except Exception:
+        return None
+
+    text = " ".join(" ".join(parts).split())
+    if len(text) < 80:
+        return None
+    return _build_document(url, title, text)

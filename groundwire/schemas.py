@@ -32,3 +32,30 @@ class SearchResponse(BaseModel):
     citations: list[Citation]
     provider: str
     cached: bool = False
+
+
+class PassageSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=1000)
+    limit: int = Field(default=8, ge=1, le=20)
+    max_chars: int = Field(default=600, ge=120, le=2000)
+    max_per_doc: int = Field(default=2, ge=1, le=5)
+    token_budget: int | None = Field(default=None, ge=50, le=32000)
+
+
+class PassageResult(BaseModel):
+    title: str
+    url: HttpUrl
+    passage: str
+    source: str = ""
+    rank: int = Field(ge=1)
+    published_at: datetime | None = None
+    score: float | None = None
+    approx_tokens: int = Field(ge=1)
+
+
+class PassageSearchResponse(BaseModel):
+    query: str
+    passages: list[PassageResult]
+    citations: list[Citation]
+    provider: str
+    total_approx_tokens: int = Field(ge=0)

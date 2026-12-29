@@ -33,36 +33,43 @@ Tantivy is an indexing library, not a hosted search service. Groundwire owns the
 
 | Capability | Status |
 |---|---|
-| Scope-limited HTTP(S) crawler | Implemented |
-| robots.txt checks and per-host delay | Implemented |
+| Scope-limited HTTP(S) crawler with sitemap discovery | Implemented |
+| Multi-format extraction (HTML, Markdown, plain text, optional PDF) | Implemented |
+| robots.txt checks, per-host locks, and async concurrency | Implemented |
 | Public-address checks and redirect revalidation | Implemented |
-| HTML article extraction and metadata | Implemented |
 | URL normalization and content fingerprinting | Implemented |
-| Persistent SQLite crawl frontier | Implemented |
+| Persistent SQLite crawl frontier and link graph | Implemented |
+| PageRank authority scoring blended into ranking | Implemented |
 | Persistent Tantivy inverted index | Implemented |
 | URL-based document replacement and batched commits | Implemented |
 | BM25 retrieval with boosted title field and lenient query fallback | Implemented |
-| Groundwire first-pass ranking layer and query-aware snippets | Implemented |
-| Conditional recrawling (`ETag` / `Last-Modified` / HTTP 304) | Implemented |
+| Groundwire ranking layer and query-aware snippets | Implemented |
+| Passage-level retrieval with token-budget control (`/v1/search/passages`) | Implemented |
+| Built-in stdio MCP server (`groundwire mcp`) | Implemented |
+| Optional hybrid lexical + Ollama embedding search (RRF) | Implemented |
+| Conditional recrawling (`ETag` / `Last-Modified` / HTTP 304) and adaptive scheduling | Implemented |
 | Canonical URL extraction and redirect frontier consolidation | Implemented |
-| Evaluation metrics helper (MRR and NDCG@k) | Implemented |
-| CLI for crawl, recrawl, search, and stats | Implemented |
-| FastAPI search and index stats endpoints (auth + rate limiting) | Implemented |
-| Distributed crawling, link graph authority, PDF indexing, semantic retrieval | Roadmap |
+| Evaluation metrics and benchmark CLI (`groundwire eval`) | Implemented |
+| CLI for crawl, recrawl, search, passages, embed, eval, mcp, and stats | Implemented |
+| FastAPI search, passage, and index stats endpoints (auth + rate limiting) | Implemented |
+| Distributed crawling, distributed index sharding, learned-to-rank | Roadmap |
 
-This is an early search-engine implementation. It does not yet crawl the entire internet, execute JavaScript, index PDFs, calculate PageRank, or provide a distributed multi-node index.
+This is an early search-engine implementation. It does not yet crawl the entire internet, execute JavaScript, or provide a distributed multi-node index.
 
 ## What's new
 
-Recent improvements to Groundwire's core engine:
+Major capabilities in Groundwire's core engine:
 
-- **Query-aware snippets:** Result previews now highlight the passage where your query terms actually appear, instead of only using the page description or opening text.
-- **Safer, crash-free search:** Queries containing special syntax (like `C++`, `foo:bar`, or unbalanced quotes) fall back to plain-word search, and unparseable page dates safely become `null`.
-- **Faster batched indexing:** The crawler buffers writes and commits/reloads Tantivy every `--commit-every` pages (default `25`) instead of after every single page.
-- **Conditional recrawling (`--recrawl`):** Stores HTTP `ETag` and `Last-Modified` validators in SQLite and sends `If-None-Match` / `If-Modified-Since` headers on recrawl (handling `304 Not Modified`).
-- **Canonical URL & redirect cleanup:** Extracts `<link rel="canonical">`, deduplicates links, orders the frontier by depth (true BFS), and marks redirect targets as done to avoid duplicate fetches.
-- **Stronger API & provider defaults:** Protects `/v1/index/stats` with the same optional API key and rate limit as `/v1/search`, lazily opens the local index, scopes cache keys by provider, and hardens `BraveProvider` parsing.
-- **Evaluation helpers:** Added `MRR` and `NDCG@k` metrics in `groundwire.indexing.evaluation` to measure ranking quality as the index evolves.
+- **Built-in MCP server (`groundwire mcp`):** Zero-dependency stdio JSON-RPC server exposing `groundwire_search`, `groundwire_search_passages`, and `groundwire_stats` directly to AI agents and local LLM workflows.
+- **Passage-level retrieval (`/v1/search/passages`, `groundwire search --passages`):** Returns overlapping grounded chunks scored against the query with `max_chars`, `max_per_doc`, and approximate `token_budget` controls.
+- **Sitemap discovery (`--use-sitemaps`):** Reads `Sitemap:` directives from `robots.txt` (or `/sitemap.xml`), safely expands `<sitemapindex>` files while rejecting XML entities/DOCTYPEs, and filters to allowed hosts.
+- **Multi-format content extraction:** Indexes HTML (Trafilatura + BeautifulSoup), Markdown (preserving `#` headings and links), plain text, and optional PDFs (`pip install -e ".[pdf]"`).
+- **Link graph & PageRank authority:** Stores normalized in-scope links in SQLite, computes iterative normalized PageRank scores after crawls, and blends authority into ranking when present.
+- **Optional hybrid search (BM25 + Ollama embeddings via RRF):** Run `groundwire embed --model nomic-embed-text` and set `GROUNDWIRE_EMBED_MODEL` to fuse Tantivy lexical search with semantic cosine similarity using Reciprocal Rank Fusion — falling back cleanly to lexical search when Ollama is offline.
+- **Concurrent host-interleaved crawling (`--concurrency`):** Runs multiple async workers with per-host locks and `robots.txt` deduplication so multi-domain crawls run in parallel while staying polite per host.
+- **Adaptive recrawl scheduling (`--recrawl-due`):** Uses `ETag` / `Last-Modified` (`304 Not Modified`) and adjusts each URL's next recrawl interval based on whether its content changed.
+- **Benchmark evaluation CLI (`groundwire eval`):** Evaluates `MRR` and `NDCG@k` against any JSONL query dataset.
+- **Safer search & batched indexing:** Lenient query fallback (`C++`, `foo:bar`, unbalanced quotes), safe date parsing, query-aware snippets, batched Tantivy commits (`--commit-every`), lazy index opening, and `/v1/index/stats` auth + rate limiting.
 
 ## Architecture
 
@@ -179,30 +186,60 @@ groundwire crawl URL [URL ...] \
   --timeout 15 \
   --max-bytes 2000000 \
   --commit-every 25 \
+  --concurrency 1 \
+  --use-sitemaps \
   --index-path data/index \
   --state-path data/crawl.sqlite3
 ~~~
 
 Options:
-- `--max-pages`: maximum successful HTML page downloads in one run.
+- `--max-pages`: maximum successful page downloads in one run.
 - `--max-depth`: maximum link depth from the seed URLs.
 - `--delay`: minimum seconds between requests to the same host.
 - `--timeout`: per-request timeout in seconds.
 - `--max-bytes`: maximum decoded response size for one page.
 - `--commit-every`: number of indexed pages buffered before committing and reloading Tantivy.
-- `--recrawl`: re-queue completed URLs and send stored `If-None-Match` / `If-Modified-Since` headers.
+- `--concurrency`: number of concurrent async workers across hosts (per-host locks keep politeness delays intact).
+- `--use-sitemaps`: discover URLs from `robots.txt` `Sitemap:` directives or `/sitemap.xml` (up to `--max-sitemaps`).
+- `--recrawl`: re-queue all completed URLs and send stored `If-None-Match` / `If-Modified-Since` headers.
+- `--recrawl-due`: re-queue only completed URLs whose adaptive `next_recrawl_at` time has elapsed.
 - `--exact-hosts-only`: do not follow links to subdomains.
 - `--index-path` and `--state-path`: persistent index and frontier locations.
 
-The crawl frontier is persistent. Pass `--recrawl` to re-check previously completed URLs using conditional HTTP requests (`ETag` / `Last-Modified` / HTTP `304 Not Modified`).
+The crawl frontier is persistent. Pass `--recrawl` or `--recrawl-due` to re-check previously completed URLs using conditional HTTP requests (`ETag` / `Last-Modified` / HTTP `304 Not Modified`).
 
-### Search
+### Search (pages or passages)
 
 ~~~bash
 groundwire search "your search terms" --limit 10
+groundwire search "your search terms" --passages --max-chars 600 --token-budget 1200
 ~~~
 
-Searches the local Tantivy index and prints JSON containing rank, URL, title, snippet, source, and score.
+Searches the local Tantivy index (and optionally fuses Ollama embeddings when `--embed-model` or `GROUNDWIRE_EMBED_MODEL` is set) and prints JSON with rank, URL, title, snippet/passage, source, and score.
+
+### MCP server (AI agents & local LLMs)
+
+~~~bash
+groundwire mcp --index-path data/index --state-path data/crawl.sqlite3
+~~~
+
+Runs Groundwire as a dependency-free stdio MCP server exposing `groundwire_search`, `groundwire_search_passages`, and `groundwire_stats`.
+
+### Embeddings (optional hybrid search)
+
+~~~bash
+groundwire embed --model nomic-embed-text --ollama-url http://127.0.0.1:11434
+~~~
+
+Computes float32 embeddings for new or updated documents using Ollama's local `/api/embed` endpoint and stores them in `data/embeddings.sqlite3`. Set `GROUNDWIRE_EMBED_MODEL=nomic-embed-text` to enable Reciprocal Rank Fusion (RRF) during search.
+
+### Evaluation
+
+~~~bash
+groundwire eval path/to/eval.jsonl --k 10
+~~~
+
+Reads JSONL queries (`{"query": "...", "relevant_urls": {"https://...": 3}}` or a list of URLs) and outputs `MRR` and `NDCG@k`.
 
 ### Stats
 
@@ -210,7 +247,7 @@ Searches the local Tantivy index and prints JSON containing rank, URL, title, sn
 groundwire stats
 ~~~
 
-Displays indexed document counts, Tantivy segments, and crawl-frontier state.
+Displays indexed document counts, Tantivy segments, crawl-frontier state, link graph edges, and authority URL counts.
 
 ## Search API
 
@@ -221,6 +258,10 @@ Returns process health, the active backend, and (for the local backend) the inde
 ### `GET /v1/index/stats`
 
 Returns local index statistics, including the document count, segment count, and index path. Uses the same optional `X-API-Key` check and rate limit as `/v1/search`. Returns HTTP 409 when an external fallback provider is selected.
+
+### `POST /v1/search/passages`
+
+Returns grounded passage chunks optimized for LLM context windows with optional `max_chars` (120–2000), `max_per_doc` (1–5), and `token_budget` (50–32000) limits, plus matching citations and `total_approx_tokens`. Uses the same optional `X-API-Key` check and rate limit. Returns HTTP 409 for external providers that do not support passage retrieval.
 
 ### `POST /v1/search`
 
@@ -291,7 +332,10 @@ Both locations can be changed using environment variables or CLI options. The `d
 |---|---|---|
 | `GROUNDWIRE_PROVIDER` | `local` | `local` (default), `demo`, `brave`, `exa`, `google` (legacy), or `tavily` |
 | `GROUNDWIRE_INDEX_PATH` | `data/index` | Local Tantivy index directory |
-| `GROUNDWIRE_CRAWL_DB_PATH` | `data/crawl.sqlite3` | SQLite frontier database |
+| `GROUNDWIRE_CRAWL_DB_PATH` | `data/crawl.sqlite3` | SQLite frontier, link graph, and authority database |
+| `GROUNDWIRE_EMBED_DB_PATH` | `data/embeddings.sqlite3` | Optional SQLite store for float32 document embeddings |
+| `GROUNDWIRE_EMBED_MODEL` | empty | Optional Ollama embedding model to enable hybrid RRF search |
+| `GROUNDWIRE_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server URL used by `groundwire embed` and hybrid search |
 | `GROUNDWIRE_CRAWLER_USER_AGENT` | GroundwireBot | User-Agent sent by the crawler |
 | `GROUNDWIRE_CACHE_TTL` | `30` | Search cache lifetime in seconds |
 | `GROUNDWIRE_CACHE_MAX_ITEMS` | `512` | Maximum cached queries per API process |
@@ -332,7 +376,7 @@ pip install -e ".[dev]"
 pytest -q
 ~~~
 
-CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and scope checks, HTML/canonical extraction, SQLite frontier state and migration, mocked crawling (robots, redirects, malformed headers, size caps, conditional recrawling), ranking and snippets, evaluation metrics, index batching and query parsing, service caching, provider adapters, and API auth/rate-limit/error paths. CI does not crawl live sites or verify real DNS behavior. Run a small crawl against a site you control before a production deployment.
+CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and scope checks, HTML/Markdown/canonical extraction, sitemap parsing and index expansion, SQLite frontier/link graph/PageRank/recrawl scheduling, mocked crawling (robots, redirects, malformed headers, size caps, conditional recrawling, sitemaps, concurrency), ranking and snippets, passage-level retrieval, hybrid RRF embedding search and fallback, stdio MCP server round-trips, evaluation metrics and JSONL loading, index batching and query parsing, service caching, provider adapters, and API auth/rate-limit/error paths. CI does not crawl live sites or verify real DNS behavior. Run a small crawl against a site you control before a production deployment.
 
 ## Roadmap
 
@@ -349,27 +393,31 @@ CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and sco
 
 ### Phase 2 — Better search quality and recrawling
 - [x] Conditional recrawling using HTTP ETag and Last-Modified (`--recrawl`)
+- [x] Adaptive recrawl scheduling (`--recrawl-due`)
 - [x] Canonical URL discovery and redirect frontier consolidation
 - [x] Query-aware passage snippets and lenient query-syntax fallback
-- [x] Evaluation metric helpers for NDCG@k and MRR (`groundwire.indexing.evaluation`)
-- [ ] Labeled search evaluation dataset and automated benchmark CLI
+- [x] Sitemap discovery (`--use-sitemaps`)
+- [x] Evaluation metric helpers and benchmark CLI (`groundwire eval`)
+- [x] Markdown, plain text, and optional PDF (`groundwire-search[pdf]`) extraction
+- [ ] Curated public search evaluation dataset
 - [ ] Better language detection and language-specific analysis
 - [ ] Ranking experiments and query suggestions
-- [ ] PDF and structured-document indexing
 
 ### Phase 3 — Link graph and scale
-- [ ] Link graph storage and authority signals
+- [x] Link graph storage and PageRank authority signals in SQLite
+- [x] Concurrent host-interleaved async crawler (`--concurrency`)
 - [ ] Distributed crawl workers and partitioned frontier
 - [ ] Shared index strategy and replication
 - [ ] Queue backends and robust retry/dead-letter handling
 - [ ] Metrics, tracing, crawl dashboards, and index maintenance
 
 ### Phase 4 — AI-native retrieval
-- [ ] Semantic/hybrid retrieval and reranking
-- [ ] Passage-level retrieval and concise grounded snippets
+- [x] Optional hybrid lexical + Ollama semantic retrieval via Reciprocal Rank Fusion (RRF)
+- [x] Passage-level retrieval with token-budget control (`/v1/search/passages`)
+- [x] Built-in stdio MCP server (`groundwire mcp`)
+- [x] Ollama tool integration for the local search engine (`examples/ollama_tool_search.py`)
 - [ ] Freshness-aware query routing
-- [ ] Ollama tool integration for the local search engine
-- [ ] Optional local embedding models and vector search
+- [ ] Cross-encoder reranking and optional HNSW/vector index backend
 
 ## Contributing
 

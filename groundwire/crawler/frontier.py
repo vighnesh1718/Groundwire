@@ -1,11 +1,30 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 class SQLiteFrontier:
-    """Durable single-process URL frontier backed by SQLite."""
+    """Durable single-process URL frontier, link graph, and authority store backed by SQLite."""
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -19,7 +38,9 @@ class SQLiteFrontier:
                 url TEXT PRIMARY KEY,
                 depth INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'queued',
-                discovered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                discovered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                next_recrawl_at TEXT NOT NULL DEFAULT '',
+                recrawl_interval_hours REAL NOT NULL DEFAULT 24.0
             )
             """
         )
@@ -34,22 +55,55 @@ class SQLiteFrontier:
             )
             """
         )
-        self._ensure_indexed_pages_columns()
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS link_graph (
+                source_url TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                PRIMARY KEY (source_url, target_url)
+            )
+            """
+        )
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS page_authority (
+                url TEXT PRIMARY KEY,
+                score REAL NOT NULL,
+                in_degree INTEGER NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        self._ensure_schema_columns()
         self.connection.execute("CREATE INDEX IF NOT EXISTS idx_frontier_status ON frontier(status)")
+        self.connection.execute("CREATE INDEX IF NOT EXISTS idx_link_graph_target ON link_graph(target_url)")
         self.connection.commit()
         self.connection.execute("UPDATE frontier SET status='queued' WHERE status='processing'")
         self.connection.commit()
 
-    def _ensure_indexed_pages_columns(self) -> None:
-        existing = {
+    def _ensure_schema_columns(self) -> None:
+        indexed_cols = {
             row["name"]
             for row in self.connection.execute("PRAGMA table_info(indexed_pages)").fetchall()
         }
-        if "etag" not in existing:
+        if "etag" not in indexed_cols:
             self.connection.execute("ALTER TABLE indexed_pages ADD COLUMN etag TEXT NOT NULL DEFAULT ''")
-        if "last_modified" not in existing:
+        if "last_modified" not in indexed_cols:
             self.connection.execute(
                 "ALTER TABLE indexed_pages ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''"
+            )
+
+        frontier_cols = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(frontier)").fetchall()
+        }
+        if "next_recrawl_at" not in frontier_cols:
+            self.connection.execute(
+                "ALTER TABLE frontier ADD COLUMN next_recrawl_at TEXT NOT NULL DEFAULT ''"
+            )
+        if "recrawl_interval_hours" not in frontier_cols:
+            self.connection.execute(
+                "ALTER TABLE frontier ADD COLUMN recrawl_interval_hours REAL NOT NULL DEFAULT 24.0"
             )
 
     def enqueue(self, url: str, depth: int) -> bool:
@@ -73,6 +127,30 @@ class SQLiteFrontier:
         self.connection.commit()
         return row["url"], int(row["depth"])
 
+    def next_url_interleaved(self, last_hosts: list[str] | None = None) -> tuple[str, int] | None:
+        """Select the next queued URL, preferring lowest depth and hosts not just fetched."""
+        rows = self.connection.execute(
+            "SELECT url, depth, rowid FROM frontier WHERE status='queued' ORDER BY depth ASC, rowid ASC LIMIT 64"
+        ).fetchall()
+        if not rows:
+            return None
+
+        recent = set(last_hosts or [])
+        chosen = rows[0]
+        if recent:
+            for row in rows:
+                host = (urlsplit(row["url"]).hostname or "").casefold()
+                if host not in recent:
+                    chosen = row
+                    break
+
+        self.connection.execute(
+            "UPDATE frontier SET status='processing' WHERE url=?",
+            (chosen["url"],),
+        )
+        self.connection.commit()
+        return chosen["url"], int(chosen["depth"])
+
     def mark(self, url: str, status: str) -> None:
         self.connection.execute("UPDATE frontier SET status=? WHERE url=?", (status, url))
         self.connection.commit()
@@ -88,13 +166,60 @@ class SQLiteFrontier:
         )
         self.connection.commit()
 
-    def requeue_completed(self) -> int:
-        """Move previously completed URLs back to queued for conditional recrawling."""
-        cursor = self.connection.execute(
-            "UPDATE frontier SET status='queued' WHERE status='done'"
+    def schedule_recrawl(
+        self,
+        url: str,
+        *,
+        changed: bool,
+        min_hours: float = 1.0,
+        max_hours: float = 24.0 * 14,
+        now: datetime | None = None,
+    ) -> float:
+        """Adaptively schedule the next recrawl time (shorter on change, longer when unchanged)."""
+        row = self.connection.execute(
+            "SELECT recrawl_interval_hours FROM frontier WHERE url=? LIMIT 1",
+            (url,),
+        ).fetchone()
+        current = float(row["recrawl_interval_hours"]) if row and row["recrawl_interval_hours"] else 24.0
+        if changed:
+            next_interval = max(min_hours, current * 0.5)
+        else:
+            next_interval = min(max_hours, max(min_hours, current * 2.0))
+        base_time = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+        next_at = (base_time + timedelta(hours=next_interval)).isoformat()
+        self.connection.execute(
+            "UPDATE frontier SET next_recrawl_at=?, recrawl_interval_hours=? WHERE url=?",
+            (next_at, next_interval, url),
         )
         self.connection.commit()
-        return cursor.rowcount
+        return next_interval
+
+    def requeue_completed(self, *, only_due: bool = False, now: datetime | None = None) -> int:
+        """Move completed URLs back to queued for conditional recrawling."""
+        if not only_due:
+            cursor = self.connection.execute(
+                "UPDATE frontier SET status='queued' WHERE status='done'"
+            )
+            self.connection.commit()
+            return cursor.rowcount
+
+        cutoff = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+        rows = self.connection.execute(
+            "SELECT url, next_recrawl_at FROM frontier WHERE status='done'"
+        ).fetchall()
+        due_urls = []
+        for row in rows:
+            scheduled = _parse_iso_utc(row["next_recrawl_at"])
+            if scheduled is None or scheduled <= cutoff:
+                due_urls.append((row["url"],))
+        if not due_urls:
+            return 0
+        self.connection.executemany(
+            "UPDATE frontier SET status='queued' WHERE url=?",
+            due_urls,
+        )
+        self.connection.commit()
+        return len(due_urls)
 
     def get_cache_validators(self, url: str) -> tuple[str, str]:
         row = self.connection.execute(
@@ -104,6 +229,13 @@ class SQLiteFrontier:
         if row is None:
             return "", ""
         return str(row["etag"] or ""), str(row["last_modified"] or "")
+
+    def get_content_hash(self, url: str) -> str:
+        row = self.connection.execute(
+            "SELECT content_hash FROM indexed_pages WHERE url=? LIMIT 1",
+            (url,),
+        ).fetchone()
+        return str(row["content_hash"] or "") if row else ""
 
     def has_duplicate_content(self, url: str, content_hash: str) -> bool:
         row = self.connection.execute(
@@ -133,6 +265,73 @@ class SQLiteFrontier:
         )
         self.connection.commit()
 
+    def record_links(self, source_url: str, target_urls: list[str]) -> None:
+        """Replace stored outgoing links for a crawled page."""
+        unique_targets = {target for target in target_urls if target and target != source_url}
+        self.connection.execute("DELETE FROM link_graph WHERE source_url=?", (source_url,))
+        if unique_targets:
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO link_graph(source_url, target_url) VALUES (?, ?)",
+                [(source_url, target) for target in unique_targets],
+            )
+        self.connection.commit()
+
+    def load_link_graph(self) -> dict[str, set[str]]:
+        graph: dict[str, set[str]] = defaultdict(set)
+        rows = self.connection.execute("SELECT source_url, target_url FROM link_graph").fetchall()
+        for row in rows:
+            graph[row["source_url"]].add(row["target_url"])
+        return dict(graph)
+
+    def compute_pagerank(self, *, damping: float = 0.85, iterations: int = 25) -> dict[str, float]:
+        """Compute normalized PageRank scores (0..1) from the stored link graph."""
+        outgoing = self.load_link_graph()
+        nodes: set[str] = set(outgoing.keys())
+        in_degree: dict[str, int] = defaultdict(int)
+        for src, targets in outgoing.items():
+            for target in targets:
+                nodes.add(target)
+                in_degree[target] += 1
+
+        if not nodes:
+            self.connection.execute("DELETE FROM page_authority")
+            self.connection.commit()
+            return {}
+
+        n = len(nodes)
+        rank = {node: 1.0 / n for node in nodes}
+        base = (1.0 - damping) / n
+        dangling_nodes = [node for node in nodes if not outgoing.get(node)]
+
+        for _ in range(max(1, iterations)):
+            dangling_mass = sum(rank[node] for node in dangling_nodes)
+            next_rank = {node: base + damping * (dangling_mass / n) for node in nodes}
+            for src, targets in outgoing.items():
+                if not targets:
+                    continue
+                share = damping * (rank[src] / len(targets))
+                for target in targets:
+                    next_rank[target] += share
+            rank = next_rank
+
+        max_score = max(rank.values(), default=0.0)
+        normalized = {
+            node: (score / max_score if max_score > 0 else 0.0)
+            for node, score in rank.items()
+        }
+        updated_at = _utc_now_iso()
+        self.connection.execute("DELETE FROM page_authority")
+        self.connection.executemany(
+            "INSERT INTO page_authority(url, score, in_degree, updated_at) VALUES (?, ?, ?, ?)",
+            [(node, normalized[node], in_degree.get(node, 0), updated_at) for node in nodes],
+        )
+        self.connection.commit()
+        return normalized
+
+    def get_authority_scores(self) -> dict[str, float]:
+        rows = self.connection.execute("SELECT url, score FROM page_authority").fetchall()
+        return {str(row["url"]): float(row["score"]) for row in rows}
+
     def stats(self) -> dict[str, int]:
         rows = self.connection.execute(
             "SELECT status, COUNT(*) AS count FROM frontier GROUP BY status"
@@ -140,6 +339,12 @@ class SQLiteFrontier:
         result = {row["status"]: int(row["count"]) for row in rows}
         result["indexed_urls"] = int(
             self.connection.execute("SELECT COUNT(*) FROM indexed_pages").fetchone()[0]
+        )
+        result["links"] = int(
+            self.connection.execute("SELECT COUNT(*) FROM link_graph").fetchone()[0]
+        )
+        result["authority_urls"] = int(
+            self.connection.execute("SELECT COUNT(*) FROM page_authority").fetchone()[0]
         )
         return result
 

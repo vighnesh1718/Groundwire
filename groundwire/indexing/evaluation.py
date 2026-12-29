@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 
@@ -79,3 +81,25 @@ def evaluate_search(
         f"ndcg@{k}": round(ndcg_total / count, 4),
         "per_query": per_query,
     }
+
+
+def load_eval_cases(path: str | Path) -> list[EvaluationCase]:
+    """Load evaluation cases from a JSONL file (supports dict or list relevant_urls)."""
+    cases: list[EvaluationCase] = []
+    for line_no, raw_line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        payload = json.loads(line)
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise ValueError(f"Line {line_no}: evaluation case missing 'query'")
+        raw_relevant = payload.get("relevant_urls")
+        if isinstance(raw_relevant, dict):
+            relevant = {str(url): int(grade) for url, grade in raw_relevant.items()}
+        elif isinstance(raw_relevant, list):
+            relevant = {str(url): 1 for url in raw_relevant}
+        else:
+            raise ValueError(f"Line {line_no}: 'relevant_urls' must be an object or list")
+        cases.append(EvaluationCase(query=query, relevant_urls=relevant))
+    return cases

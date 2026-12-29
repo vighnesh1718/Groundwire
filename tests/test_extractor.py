@@ -23,3 +23,29 @@ def test_extract_page_returns_article_and_links():
     assert "inverted index" in page["text"].lower()
     assert page["links"].count("https://example.com/next") == 1
     assert page["content_hash"]
+
+
+def test_extract_markdown_text_and_content_types():
+    from groundwire.crawler.extractor import (
+        classify_content_type,
+        extract_pdf_bytes,
+        extract_text_document,
+    )
+
+    assert classify_content_type("text/html; charset=utf-8") == "html"
+    assert classify_content_type("text/markdown") == "markdown"
+    assert classify_content_type("text/plain", "https://example.com/README.md") == "markdown"
+    assert classify_content_type("text/plain", "https://example.com/notes.txt") == "text"
+
+    md = (
+        "# Groundwire Docs\n\n"
+        "Groundwire indexes clean Markdown documentation pages directly alongside HTML articles "
+        "and follows [related links](/docs/guide.md) automatically for local LLM search."
+    )
+    doc = extract_text_document(md, "https://example.com/index.md", is_markdown=True)
+    assert doc is not None
+    assert doc["title"] == "Groundwire Docs"
+    assert "https://example.com/docs/guide.md" in doc["links"]
+
+    # Gracefully returns None when given empty or unreadable bytes (or missing pypdf).
+    assert extract_pdf_bytes(b"", "https://example.com/file.pdf") is None

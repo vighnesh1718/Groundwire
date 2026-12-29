@@ -7,6 +7,8 @@ Environment:
     OLLAMA_BASE_URL=http://127.0.0.1:11434
     OLLAMA_MODEL=qwen2.5:7b
     GROUNDWIRE_URL=http://127.0.0.1:8000
+    GROUNDWIRE_USE_PASSAGES=1  # set to 0 for whole-page snippets instead of chunked passages
+    GROUNDWIRE_TOKEN_BUDGET=1200  # approximate token cap for passage responses
     GROUNDWIRE_API_KEY=...  # only when Groundwire API-key auth is enabled
 """
 
@@ -19,6 +21,8 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip(
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 GROUNDWIRE_URL = os.getenv("GROUNDWIRE_URL", "http://127.0.0.1:8000").rstrip("/")
 GROUNDWIRE_API_KEY = os.getenv("GROUNDWIRE_API_KEY")
+GROUNDWIRE_USE_PASSAGES = os.getenv("GROUNDWIRE_USE_PASSAGES", "1") != "0"
+GROUNDWIRE_TOKEN_BUDGET = int(os.getenv("GROUNDWIRE_TOKEN_BUDGET", "1200"))
 
 TOOLS = [
     {
@@ -41,9 +45,15 @@ TOOLS = [
 
 def call_groundwire(query: str, limit: int = 5) -> dict:
     headers = {"X-API-Key": GROUNDWIRE_API_KEY} if GROUNDWIRE_API_KEY else {}
+    if GROUNDWIRE_USE_PASSAGES:
+        endpoint = f"{GROUNDWIRE_URL}/v1/search/passages"
+        payload = {"query": query, "limit": limit, "token_budget": GROUNDWIRE_TOKEN_BUDGET}
+    else:
+        endpoint = f"{GROUNDWIRE_URL}/v1/search"
+        payload = {"query": query, "limit": limit}
     response = httpx.post(
-        f"{GROUNDWIRE_URL}/v1/search",
-        json={"query": query, "limit": limit},
+        endpoint,
+        json=payload,
         headers=headers,
         timeout=30,
     )

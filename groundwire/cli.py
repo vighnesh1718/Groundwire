@@ -4,12 +4,16 @@ import argparse
 import asyncio
 import json
 import logging
+import sys
 
 from groundwire.config import settings
-from groundwire.crawler.engine import Crawler, CrawlConfig
+from groundwire.crawler.engine import CrawlConfig, Crawler
 from groundwire.crawler.frontier import SQLiteFrontier
+from groundwire.indexing.evaluation import evaluate_search, load_eval_cases
+from groundwire.indexing.hybrid import EmbeddingStore, OllamaEmbedder
 from groundwire.indexing.store import TantivyIndexStore
 from groundwire.local_search import LocalSearchProvider
+from groundwire.mcp_server import GroundwireMCPServer
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -18,6 +22,7 @@ def _parser() -> argparse.ArgumentParser:
         description="Crawl public websites, build your own local index, and search it.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+
     crawl = commands.add_parser("crawl", help="Crawl seed websites into the local index")
     crawl.add_argument("seeds", nargs="+")
     crawl.add_argument("--max-pages", type=int, default=100)
@@ -27,18 +32,47 @@ def _parser() -> argparse.ArgumentParser:
     crawl.add_argument("--max-bytes", type=int, default=2_000_000)
     crawl.add_argument("--exact-hosts-only", action="store_true")
     crawl.add_argument("--commit-every", type=int, default=25)
-    crawl.add_argument("--recrawl", action="store_true", help="Re-queue completed URLs for conditional recrawling")
+    crawl.add_argument("--concurrency", type=int, default=1, help="Concurrent async crawl workers across hosts")
+    crawl.add_argument("--recrawl", action="store_true", help="Re-queue all completed URLs for conditional recrawling")
+    crawl.add_argument("--recrawl-due", action="store_true", help="Re-queue only completed URLs due for recrawl")
+    crawl.add_argument("--use-sitemaps", action="store_true", help="Discover pages via robots.txt Sitemap directives or /sitemap.xml")
+    crawl.add_argument("--max-sitemaps", type=int, default=10)
     crawl.add_argument("--index-path", default=settings.groundwire_index_path)
     crawl.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
 
     search = commands.add_parser("search", help="Search the local Groundwire index")
     search.add_argument("query", nargs="+")
     search.add_argument("--limit", type=int, default=10)
+    search.add_argument("--passages", action="store_true", help="Return chunked passages for LLM grounding")
+    search.add_argument("--max-chars", type=int, default=600)
+    search.add_argument("--token-budget", type=int, default=None)
     search.add_argument("--index-path", default=settings.groundwire_index_path)
+    search.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
+    search.add_argument("--embed-db-path", default=settings.groundwire_embed_db_path)
+    search.add_argument("--embed-model", default=settings.groundwire_embed_model)
+    search.add_argument("--ollama-url", default=settings.groundwire_ollama_url)
 
     stats = commands.add_parser("stats", help="Show index and crawler counts")
     stats.add_argument("--index-path", default=settings.groundwire_index_path)
     stats.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
+
+    mcp = commands.add_parser("mcp", help="Run Groundwire as a stdio MCP server for AI agents")
+    mcp.add_argument("--index-path", default=settings.groundwire_index_path)
+    mcp.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
+
+    eval_cmd = commands.add_parser("eval", help="Evaluate ranking quality (MRR and NDCG@k) on a JSONL dataset")
+    eval_cmd.add_argument("dataset", help="Path to JSONL evaluation file")
+    eval_cmd.add_argument("--k", type=int, default=10)
+    eval_cmd.add_argument("--index-path", default=settings.groundwire_index_path)
+    eval_cmd.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
+
+    embed = commands.add_parser("embed", help="Generate optional Ollama embeddings for hybrid search")
+    embed.add_argument("--model", default=settings.groundwire_embed_model or "nomic-embed-text")
+    embed.add_argument("--ollama-url", default=settings.groundwire_ollama_url)
+    embed.add_argument("--batch-size", type=int, default=16)
+    embed.add_argument("--index-path", default=settings.groundwire_index_path)
+    embed.add_argument("--embed-db-path", default=settings.groundwire_embed_db_path)
+
     return parser
 
 
@@ -54,13 +88,50 @@ async def _run_crawl(args) -> None:
         user_agent=settings.groundwire_crawler_user_agent,
         include_subdomains=not args.exact_hosts_only,
         commit_every=max(1, args.commit_every),
+        concurrency=max(1, args.concurrency),
         recrawl=args.recrawl,
+        recrawl_due_only=args.recrawl_due,
+        use_sitemaps=args.use_sitemaps,
+        max_sitemaps=max(1, args.max_sitemaps),
     )
     try:
         crawler = Crawler(index, frontier, config)
         print(json.dumps(await crawler.crawl(args.seeds), indent=2))
     finally:
         frontier.close()
+
+
+async def _run_embed(args) -> dict:
+    index = TantivyIndexStore(args.index_path)
+    store = EmbeddingStore(args.embed_db_path)
+    embedder = OllamaEmbedder(args.model, base_url=args.ollama_url)
+    try:
+        docs = index.iter_documents()
+        pending = [
+            doc for doc in docs
+            if doc["url"] and doc["content_hash"] != store.get_content_hash(doc["url"], args.model)
+        ]
+        batch_size = max(1, int(args.batch_size))
+        embedded = 0
+        for offset in range(0, len(pending), batch_size):
+            batch = pending[offset : offset + batch_size]
+            inputs = [f"{doc['title']}\n\n{doc['text'][:4000]}" for doc in batch]
+            vectors = await embedder.embed(inputs)
+            rows = [
+                (doc["url"], args.model, doc["content_hash"], vec)
+                for doc, vec in zip(batch, vectors)
+            ]
+            embedded += store.upsert_many(rows)
+        return {
+            "model": args.model,
+            "total_documents": len(docs),
+            "embedded": embedded,
+            "skipped_unchanged": len(docs) - len(pending),
+            "stored_embeddings": store.count(args.model),
+            "embed_db_path": str(args.embed_db_path),
+        }
+    finally:
+        store.close()
 
 
 def main() -> None:
@@ -71,16 +142,51 @@ def main() -> None:
     if args.command == "crawl":
         asyncio.run(_run_crawl(args))
     elif args.command == "search":
-        provider = LocalSearchProvider(args.index_path)
-        results = provider.index.search(" ".join(args.query), limit=max(1, min(args.limit, 50)))
+        provider = LocalSearchProvider(
+            args.index_path,
+            state_path=args.state_path,
+            embed_db_path=args.embed_db_path,
+            embed_model=args.embed_model,
+            ollama_url=args.ollama_url,
+        )
+        query_text = " ".join(args.query)
+        clamped_limit = max(1, min(args.limit, 50))
+        if args.passages:
+            results = asyncio.run(
+                provider.search_passages(
+                    query_text,
+                    limit=clamped_limit,
+                    max_chars=max(120, args.max_chars),
+                    token_budget=args.token_budget,
+                )
+            )
+        else:
+            results = asyncio.run(provider.search(query_text, limit=clamped_limit))
         print(json.dumps([item.model_dump(mode="json") for item in results], indent=2))
     elif args.command == "stats":
-        provider = LocalSearchProvider(args.index_path)
+        provider = LocalSearchProvider(args.index_path, state_path=args.state_path)
         frontier = SQLiteFrontier(args.state_path)
         try:
             print(json.dumps({"index": provider.stats(), "crawler": frontier.stats()}, indent=2))
         finally:
             frontier.close()
+    elif args.command == "mcp":
+        # Keep stdout strictly reserved for JSON-RPC messages.
+        logging.getLogger().handlers.clear()
+        logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+        server = GroundwireMCPServer(args.index_path, args.state_path)
+        server.serve_stdio()
+    elif args.command == "eval":
+        cases = load_eval_cases(args.dataset)
+        provider = LocalSearchProvider(args.index_path, state_path=args.state_path)
+        report = evaluate_search(
+            lambda q, k: [str(item.url) for item in provider.index.search(q, limit=k, authority_scores=provider._load_authority_scores())],
+            cases,
+            k=max(1, args.k),
+        )
+        print(json.dumps(report, indent=2))
+    elif args.command == "embed":
+        print(json.dumps(asyncio.run(_run_embed(args)), indent=2))
 
 
 if __name__ == "__main__":

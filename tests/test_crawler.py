@@ -29,8 +29,11 @@ def _install_mock_http(monkeypatch, handler):
     async def always_public(_url: str) -> bool:
         return True
 
+    from groundwire.crawler import sitemap as sitemap_mod
+
     monkeypatch.setattr(crawler_engine.httpx, "AsyncClient", MockedAsyncClient)
     monkeypatch.setattr(crawler_engine, "is_public_http_url", always_public)
+    monkeypatch.setattr(sitemap_mod, "is_public_http_url", always_public)
 
 
 def test_crawler_handles_redirects_canonical_malformed_cl_and_recrawl(tmp_path, monkeypatch):
@@ -147,5 +150,86 @@ def test_crawler_enforces_streaming_size_limit(tmp_path, monkeypatch):
         summary = asyncio.run(crawler.crawl(["https://example.com/"]))
         assert summary["indexed"] == 0
         assert summary["failed_or_skipped"] == 1
+    finally:
+        frontier.close()
+
+
+def test_crawler_sitemaps_markdown_authority_and_concurrency(tmp_path, monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/robots.txt"):
+            return httpx.Response(200, text="User-agent: *\nAllow: /\nSitemap: https://a.test/sitemap.xml\n")
+        if url == "https://a.test/sitemap.xml":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/xml"},
+                text="<urlset><url><loc>https://a.test/doc.md</loc></url></urlset>",
+            )
+        if url == "https://a.test/doc.md":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/markdown"},
+                text=(
+                    "# Markdown Guide\n\n"
+                    "Groundwire crawls raw Markdown docs cleanly alongside HTML pages and records links "
+                    "to [hub](https://b.test/hub) for PageRank authority calculation."
+                ),
+            )
+        if url == "https://a.test/":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text=ARTICLE_HTML.format(
+                    title="Site A Home",
+                    canonical="https://a.test/",
+                    body="Homepage introducing Groundwire crawler indexing.",
+                    links='<a href="https://b.test/hub">Hub</a>',
+                ),
+            )
+        if url == "https://b.test/":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text=ARTICLE_HTML.format(
+                    title="Site B Home",
+                    canonical="https://b.test/",
+                    body="Companion documentation portal for search experiments.",
+                    links='<a href="https://b.test/hub">Hub</a>',
+                ),
+            )
+        if url == "https://b.test/hub":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text=ARTICLE_HTML.format(
+                    title="Shared Hub",
+                    canonical="https://b.test/hub",
+                    body="Central reference page linked from multiple crawled documents.",
+                    links="",
+                ),
+            )
+        return httpx.Response(404)
+
+    _install_mock_http(monkeypatch, handler)
+
+    index = TantivyIndexStore(tmp_path / "index")
+    frontier = SQLiteFrontier(tmp_path / "crawl.sqlite3")
+    try:
+        crawler = Crawler(
+            index,
+            frontier,
+            CrawlConfig(
+                max_pages=10,
+                max_depth=1,
+                delay_seconds=0,
+                use_sitemaps=True,
+                concurrency=2,
+                update_authority=True,
+            ),
+        )
+        summary = asyncio.run(crawler.crawl(["https://a.test/", "https://b.test/"]))
+        assert summary["sitemap_urls_enqueued"] == 1
+        assert summary["indexed"] == 4
+        assert frontier.get_authority_scores()["https://b.test/hub"] == 1.0
     finally:
         frontier.close()

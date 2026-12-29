@@ -97,14 +97,24 @@ def build_snippet(
     return _truncate_text(fallback, max_length)
 
 
-def rank_candidates(query: str, candidates: list[dict], limit: int = 10) -> list[dict]:
-    """Blend BM25 with transparent title, freshness, and content-quality signals."""
+def rank_candidates(
+    query: str,
+    candidates: list[dict],
+    limit: int = 10,
+    *,
+    authority_scores: dict[str, float] | None = None,
+) -> list[dict]:
+    """Blend BM25 with transparent title, freshness, content-quality, and authority signals."""
     if not candidates:
         return []
 
     normalized_query = " ".join(query.casefold().split())
     query_tokens = set(_tokens(normalized_query))
     max_bm25 = max((max(0.0, float(item.get("bm25_score", 0.0))) for item in candidates), default=0.0)
+    use_authority = bool(
+        authority_scores
+        and any(float(authority_scores.get(item.get("url", ""), 0.0)) > 0.0 for item in candidates)
+    )
     now = datetime.now(timezone.utc)
     ranked = []
 
@@ -130,13 +140,24 @@ def rank_candidates(query: str, candidates: list[dict], limit: int = 10) -> list
             freshness = 0.35
 
         content_quality = min(len(body) / 1600.0, 1.0)
-        score = (
-            0.70 * lexical
-            + 0.16 * title_coverage
-            + 0.05 * phrase
-            + 0.05 * freshness
-            + 0.04 * content_quality
-        )
+        authority = min(1.0, max(0.0, float((authority_scores or {}).get(item.get("url", ""), 0.0))))
+        if use_authority:
+            score = (
+                0.64 * lexical
+                + 0.14 * title_coverage
+                + 0.05 * phrase
+                + 0.04 * freshness
+                + 0.03 * content_quality
+                + 0.10 * authority
+            )
+        else:
+            score = (
+                0.70 * lexical
+                + 0.16 * title_coverage
+                + 0.05 * phrase
+                + 0.05 * freshness
+                + 0.04 * content_quality
+            )
 
         item["snippet"] = build_snippet(query, body, item.get("description") or "")
         item["score"] = round(score, 6)
@@ -146,6 +167,7 @@ def rank_candidates(query: str, candidates: list[dict], limit: int = 10) -> list
             "title_phrase": phrase,
             "freshness": round(freshness, 4),
             "content_quality": round(content_quality, 4),
+            "authority": round(authority, 4),
         }
         ranked.append(item)
 

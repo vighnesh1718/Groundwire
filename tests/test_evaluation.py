@@ -31,3 +31,19 @@ def test_evaluate_search_aggregates_metrics():
     assert report["cases"] == 2
     assert report["mrr"] == 0.75
     assert 0.7 < report["ndcg@5"] < 0.9
+
+
+def test_load_eval_cases_from_jsonl(tmp_path):
+    from groundwire.indexing.evaluation import load_eval_cases
+
+    dataset = tmp_path / "eval.jsonl"
+    dataset.write_text(
+        "# sample comment\n"
+        '{"query": "asyncio", "relevant_urls": {"https://example.com/a": 3}}\n'
+        '{"query": "tantivy", "relevant_urls": ["https://example.com/b"]}\n',
+        encoding="utf-8",
+    )
+    cases = load_eval_cases(dataset)
+    assert len(cases) == 2
+    assert cases[0].relevant_urls == {"https://example.com/a": 3}
+    assert cases[1].relevant_urls == {"https://example.com/b": 1}

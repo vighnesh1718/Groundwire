@@ -6,9 +6,10 @@ from typing import Iterable
 
 import tantivy
 
+from groundwire.indexing.passages import extract_best_passages
 from groundwire.indexing.ranking import rank_candidates
 from groundwire.providers.dates import parse_published_date
-from groundwire.schemas import SearchResult
+from groundwire.schemas import PassageResult, SearchResult
 
 _DEFAULT_QUERY_FIELDS = ["title", "body"]
 _DEFAULT_FIELD_BOOSTS = {"title": 3.0, "body": 1.0}
@@ -115,14 +116,20 @@ class TantivyIndexStore:
             except ValueError:
                 return None
 
-    def search(self, query: str, limit: int = 10) -> list[SearchResult]:
+    def _retrieve_ranked_candidates(
+        self,
+        query: str,
+        limit: int,
+        *,
+        authority_scores: dict[str, float] | None = None,
+    ) -> tuple[str, list[dict]]:
         clean_query = " ".join(query.split())
         if not clean_query:
-            return []
+            return "", []
 
         parsed = self._parse_query(clean_query)
         if parsed is None:
-            return []
+            return clean_query, []
 
         searcher = self.index.searcher()
         response = searcher.search(parsed, limit=max(limit * 5, limit))
@@ -145,7 +152,81 @@ class TantivyIndexStore:
                 "bm25_score": float(bm25_score),
             })
 
-        ranked = rank_candidates(clean_query, candidates, limit=limit)
+        return clean_query, rank_candidates(
+            clean_query,
+            candidates,
+            limit=limit,
+            authority_scores=authority_scores,
+        )
+
+    def get_documents_by_urls(self, urls: Iterable[str]) -> dict[str, dict]:
+        """Fetch stored documents by exact URL (used by hybrid semantic fusion)."""
+        searcher = self.index.searcher()
+        schema = self.index.schema
+        found: dict[str, dict] = {}
+        for raw_url in urls:
+            url = str(raw_url or "").strip()
+            if not url or url in found:
+                continue
+            query = tantivy.Query.term_query(schema, "url", url)
+            response = searcher.search(query, limit=1)
+            if not response.hits:
+                continue
+            _, address = response.hits[0]
+            stored = searcher.doc(address).to_dict()
+
+            def value(key):
+                return (stored.get(key) or [""])[0]
+
+            found[url] = {
+                "url": value("url"),
+                "title": value("title"),
+                "text": value("body"),
+                "description": value("description"),
+                "domain": value("domain"),
+                "published_at": value("published_at"),
+                "fetched_at": value("fetched_at"),
+                "content_hash": value("content_hash"),
+            }
+        return found
+
+    def iter_documents(self, batch_size: int = 100) -> list[dict]:
+        """Return stored documents for offline tasks such as embedding generation."""
+        searcher = self.index.searcher()
+        docs: list[dict] = []
+        if searcher.num_docs == 0:
+            return docs
+        query = tantivy.Query.all_query()
+        response = searcher.search(query, limit=max(searcher.num_docs, batch_size))
+        for _, address in response.hits:
+            stored = searcher.doc(address).to_dict()
+
+            def value(key):
+                return (stored.get(key) or [""])[0]
+
+            docs.append({
+                "url": value("url"),
+                "title": value("title"),
+                "text": value("body"),
+                "description": value("description"),
+                "domain": value("domain"),
+                "published_at": value("published_at"),
+                "content_hash": value("content_hash"),
+            })
+        return docs
+
+    def search(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        authority_scores: dict[str, float] | None = None,
+    ) -> list[SearchResult]:
+        _, ranked = self._retrieve_ranked_candidates(
+            query,
+            limit,
+            authority_scores=authority_scores,
+        )
         return [
             SearchResult(
                 title=item["title"],
@@ -157,6 +238,45 @@ class TantivyIndexStore:
                 score=item["score"],
             )
             for rank, item in enumerate(ranked, start=1)
+        ]
+
+    def search_passages(
+        self,
+        query: str,
+        limit: int = 8,
+        *,
+        max_chars: int = 600,
+        max_per_doc: int = 2,
+        token_budget: int | None = None,
+        authority_scores: dict[str, float] | None = None,
+    ) -> list[PassageResult]:
+        clean_query, ranked = self._retrieve_ranked_candidates(
+            query,
+            max(limit * 2, 10),
+            authority_scores=authority_scores,
+        )
+        if not ranked:
+            return []
+        passages = extract_best_passages(
+            clean_query,
+            ranked,
+            limit=limit,
+            max_chars=max_chars,
+            max_per_doc=max_per_doc,
+            token_budget=token_budget,
+        )
+        return [
+            PassageResult(
+                title=item["title"],
+                url=item["url"],
+                passage=item["passage"],
+                source=item["source"],
+                rank=rank,
+                published_at=parse_published_date(item["published_at"]),
+                score=item["score"],
+                approx_tokens=item["approx_tokens"],
+            )
+            for rank, item in enumerate(passages, start=1)
         ]
 
     @property

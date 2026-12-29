@@ -14,7 +14,13 @@ from groundwire.providers.exa import ExaProvider
 from groundwire.providers.google import GoogleProvider
 from groundwire.providers.tavily import TavilyProvider
 from groundwire.rate_limit import SlidingWindowRateLimiter
-from groundwire.schemas import Citation, SearchRequest, SearchResponse
+from groundwire.schemas import (
+    Citation,
+    PassageSearchRequest,
+    PassageSearchResponse,
+    SearchRequest,
+    SearchResponse,
+)
 from groundwire.service import SearchService
 
 logger = logging.getLogger("groundwire")
@@ -24,7 +30,13 @@ def build_service():
     provider_name = settings.groundwire_provider.casefold().strip()
     timeout = settings.groundwire_request_timeout
     if provider_name == "local":
-        provider = LocalSearchProvider(settings.groundwire_index_path)
+        provider = LocalSearchProvider(
+            settings.groundwire_index_path,
+            state_path=settings.groundwire_crawl_db_path,
+            embed_db_path=settings.groundwire_embed_db_path,
+            embed_model=settings.groundwire_embed_model,
+            ollama_url=settings.groundwire_ollama_url,
+        )
     elif provider_name == "demo":
         provider = DemoProvider()
     elif provider_name == "brave":
@@ -127,4 +139,49 @@ async def search(
         citations=citations,
         provider=service.provider.name,
         cached=cached,
+    )
+
+
+@app.post("/v1/search/passages", response_model=PassageSearchResponse)
+async def search_passages(
+    request: PassageSearchRequest,
+    http_request: Request,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    blocked = _enforce_access(http_request, x_api_key)
+    if blocked is not None:
+        return blocked
+    if not hasattr(service.provider, "search_passages"):
+        raise HTTPException(
+            status_code=409,
+            detail="The configured provider does not support passage search",
+        )
+    try:
+        passages = await service.provider.search_passages(
+            request.query,
+            limit=request.limit,
+            max_chars=request.max_chars,
+            max_per_doc=request.max_per_doc,
+            token_budget=request.token_budget,
+        )
+    except Exception as exc:
+        logger.error("Passage search %s failed (%s)", service.provider.name, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Passage search operation failed") from None
+
+    citations = [
+        Citation(
+            id=f"[{item.rank}]",
+            title=item.title,
+            url=item.url,
+            source=item.source,
+            published_at=item.published_at,
+        )
+        for item in passages
+    ]
+    return PassageSearchResponse(
+        query=request.query,
+        passages=passages,
+        citations=citations,
+        provider=service.provider.name,
+        total_approx_tokens=sum(item.approx_tokens for item in passages),
     )
