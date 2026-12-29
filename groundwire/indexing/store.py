@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import re
 from pathlib import Path
 from typing import Iterable
@@ -16,7 +17,7 @@ _DEFAULT_FIELD_BOOSTS = {"title": 3.0, "body": 1.0}
 
 
 class TantivyIndexStore:
-    """Persistent Tantivy index with exact-URL document replacement and batched commits."""
+    """Persistent Tantivy index with exact-URL replacement, batched commits, fuzzy fallback, and suggestions."""
 
     def __init__(self, path: str | Path = "data/index", writer_heap_size: int = 15_000_000):
         self.path = Path(path)
@@ -95,6 +96,25 @@ class TantivyIndexStore:
             self._writer = None
             self._pending_count = 0
 
+    def optimize(self) -> dict:
+        """Commit pending writes, wait for segment merges, and garbage-collect obsolete files."""
+        self.commit()
+        segments_before = self.segment_count
+        writer = self.index.writer(heap_size=self.writer_heap_size, num_threads=1)
+        writer.commit()
+        writer.wait_merging_threads()
+
+        gc_writer = self.index.writer(heap_size=self.writer_heap_size, num_threads=1)
+        gc_writer.garbage_collect_files()
+        gc_writer.commit()
+        self.index.reload()
+        return {
+            "documents": self.document_count,
+            "segments_before": segments_before,
+            "segments_after": self.segment_count,
+            "index_path": str(self.path),
+        }
+
     def _parse_query(self, clean_query: str):
         try:
             return self.index.parse_query(
@@ -116,28 +136,97 @@ class TantivyIndexStore:
             except ValueError:
                 return None
 
-    def _retrieve_ranked_candidates(
-        self,
-        query: str,
-        limit: int,
-        *,
-        authority_scores: dict[str, float] | None = None,
-        language: str | None = None,
-    ) -> tuple[str, list[dict]]:
-        clean_query = " ".join(query.split())
-        if not clean_query:
-            return "", []
+    def _build_fuzzy_query(self, clean_query: str):
+        tokens = [
+            token.casefold()
+            for token in re.findall(r"\w+", clean_query, flags=re.UNICODE)
+            if len(token) >= 4
+        ]
+        if not tokens:
+            return None
+        schema = self.index.schema
+        subqueries = []
+        for token in tokens[:8]:
+            distance = 1 if len(token) <= 5 else 2
+            title_q = tantivy.Query.fuzzy_term_query(
+                schema, "title", token, distance=distance, transposition_cost_one=True
+            )
+            body_q = tantivy.Query.fuzzy_term_query(
+                schema, "body", token, distance=distance, transposition_cost_one=True
+            )
+            subqueries.append((tantivy.Occur.Should, tantivy.Query.boost_query(title_q, 3.0)))
+            subqueries.append((tantivy.Occur.Should, body_q))
+        return tantivy.Query.boolean_query(subqueries)
 
-        parsed = self._parse_query(clean_query)
-        if parsed is None:
-            return clean_query, []
+    def did_you_mean(self, query: str) -> str | None:
+        """Suggest a corrected query string using close indexed vocabulary terms."""
+        tokens = re.findall(r"\w+", query.casefold(), flags=re.UNICODE)
+        if not tokens:
+            return None
+        searcher = self.index.searcher()
+        if searcher.num_docs == 0:
+            return None
+
+        title_vocab = [term for term, _ in searcher.terms_with_prefix("title", "", limit=2000)]
+        body_vocab = [term for term, _ in searcher.terms_with_prefix("body", "", limit=3000)]
+        vocab = list(dict.fromkeys(title_vocab + body_vocab))
+        if not vocab:
+            return None
+
+        corrected: list[str] = []
+        changed = False
+        for token in tokens:
+            if len(token) < 4:
+                corrected.append(token)
+                continue
+            has_exact = (
+                searcher.doc_freq("title", token) > 0
+                or searcher.doc_freq("body", token) > 0
+            )
+            if has_exact:
+                corrected.append(token)
+                continue
+            matches = difflib.get_close_matches(token, vocab, n=1, cutoff=0.72)
+            if matches and matches[0] != token:
+                corrected.append(matches[0])
+                changed = True
+            else:
+                corrected.append(token)
+        return " ".join(corrected) if changed else None
+
+    def suggest(self, prefix: str, limit: int = 8) -> list[dict]:
+        """Return autocomplete query suggestions from indexed title and body terms."""
+        clean = " ".join((prefix or "").split())
+        if not clean:
+            return []
+        parts = clean.split(" ")
+        leading = " ".join(parts[:-1])
+        tail = re.sub(r"[^\w]", "", parts[-1].casefold(), flags=re.UNICODE)
+        if not tail:
+            return []
 
         searcher = self.index.searcher()
-        pool = max(limit * 8, 40) if language else max(limit * 5, limit)
-        response = searcher.search(parsed, limit=pool)
-        candidates = []
+        if searcher.num_docs == 0:
+            return []
 
-        for bm25_score, address in response.hits:
+        counts: dict[str, int] = {}
+        for term, count in searcher.terms_with_prefix("title", tail, limit=max(limit * 3, 20)):
+            counts[term] = counts.get(term, 0) + int(count) * 2
+        for term, count in searcher.terms_with_prefix("body", tail, limit=max(limit * 3, 20)):
+            counts[term] = counts.get(term, 0) + int(count)
+
+        ranked_terms = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[: max(1, limit)]
+        return [
+            {
+                "suggestion": f"{leading} {term}".strip() if leading else term,
+                "count": count,
+            }
+            for term, count in ranked_terms
+        ]
+
+    def _collect_hits(self, searcher, hits) -> list[dict]:
+        candidates = []
+        for bm25_score, address in hits:
             stored = searcher.doc(address).to_dict()
 
             def value(key):
@@ -153,7 +242,36 @@ class TantivyIndexStore:
                 "fetched_at": value("fetched_at"),
                 "bm25_score": float(bm25_score),
             })
+        return candidates
 
+    def _retrieve_ranked_candidates(
+        self,
+        query: str,
+        limit: int,
+        *,
+        authority_scores: dict[str, float] | None = None,
+        language: str | None = None,
+        fuzzy_fallback: bool = True,
+    ) -> tuple[str, list[dict]]:
+        clean_query = " ".join(query.split())
+        if not clean_query:
+            return "", []
+
+        parsed = self._parse_query(clean_query)
+        if parsed is None:
+            return clean_query, []
+
+        searcher = self.index.searcher()
+        pool = max(limit * 8, 40) if language else max(limit * 5, limit)
+        response = searcher.search(parsed, limit=pool)
+        hits = response.hits
+
+        if not hits and fuzzy_fallback:
+            fuzzy_query = self._build_fuzzy_query(clean_query)
+            if fuzzy_query is not None:
+                hits = searcher.search(fuzzy_query, limit=pool).hits
+
+        candidates = self._collect_hits(searcher, hits)
         return clean_query, rank_candidates(
             clean_query,
             candidates,

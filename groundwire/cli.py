@@ -39,6 +39,8 @@ def _parser() -> argparse.ArgumentParser:
     crawl.add_argument("--recrawl-due", action="store_true", help="Re-queue only completed URLs due for recrawl")
     crawl.add_argument("--use-sitemaps", action="store_true", help="Discover pages via robots.txt Sitemap directives or /sitemap.xml")
     crawl.add_argument("--max-sitemaps", type=int, default=10)
+    crawl.add_argument("--max-retries", type=int, default=2, help="Retries with exponential backoff for transient HTTP/network errors")
+    crawl.add_argument("--retry-dead", action="store_true", help="Re-queue previously dead-lettered URLs")
     crawl.add_argument("--index-path", default=settings.groundwire_index_path)
     crawl.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
 
@@ -77,6 +79,18 @@ def _parser() -> argparse.ArgumentParser:
     embed.add_argument("--index-path", default=settings.groundwire_index_path)
     embed.add_argument("--embed-db-path", default=settings.groundwire_embed_db_path)
 
+    suggest = commands.add_parser("suggest", help="Suggest autocomplete query completions from the local index")
+    suggest.add_argument("prefix", nargs="+")
+    suggest.add_argument("--limit", type=int, default=8)
+    suggest.add_argument("--index-path", default=settings.groundwire_index_path)
+
+    optimize = commands.add_parser("optimize", help="Merge Tantivy segments and garbage-collect obsolete index files")
+    optimize.add_argument("--index-path", default=settings.groundwire_index_path)
+
+    dead = commands.add_parser("dead-letters", help="List URLs that exhausted crawler retries")
+    dead.add_argument("--limit", type=int, default=50)
+    dead.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
+
     return parser
 
 
@@ -97,6 +111,8 @@ async def _run_crawl(args) -> None:
         recrawl_due_only=args.recrawl_due,
         use_sitemaps=args.use_sitemaps,
         max_sitemaps=max(1, args.max_sitemaps),
+        max_retries=max(0, args.max_retries),
+        retry_dead=args.retry_dead,
     )
     try:
         crawler = Crawler(index, frontier, config)
@@ -216,6 +232,18 @@ def main() -> None:
         print(json.dumps(report, indent=2))
     elif args.command == "embed":
         print(json.dumps(asyncio.run(_run_embed(args)), indent=2))
+    elif args.command == "suggest":
+        provider = LocalSearchProvider(args.index_path)
+        print(json.dumps(provider.suggest(" ".join(args.prefix), limit=max(1, min(args.limit, 20))), indent=2))
+    elif args.command == "optimize":
+        store = TantivyIndexStore(args.index_path)
+        print(json.dumps(store.optimize(), indent=2))
+    elif args.command == "dead-letters":
+        frontier = SQLiteFrontier(args.state_path)
+        try:
+            print(json.dumps(frontier.dead_letters(limit=max(1, args.limit)), indent=2))
+        finally:
+            frontier.close()
 
 
 if __name__ == "__main__":

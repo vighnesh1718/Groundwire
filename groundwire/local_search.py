@@ -156,3 +156,9 @@ class LocalSearchProvider:
         info = self.index.stats()
         info["hybrid_model"] = self.embed_model or None
         return info
+
+    def suggest(self, prefix: str, limit: int = 8) -> list[dict]:
+        return self.index.suggest(prefix, limit=limit)
+
+    def did_you_mean(self, query: str) -> str | None:
+        return self.index.did_you_mean(query)

@@ -165,7 +165,8 @@
 
     <form id="search-form">
       <div class="search-row">
-        <input id="query" type="search" placeholder="Search your local index..." autocomplete="off" required />
+        <input id="query" type="search" list="suggestions" placeholder="Search your local index..." autocomplete="off" required />
+        <datalist id="suggestions"></datalist>
         <button id="submit-btn" type="submit">Search</button>
       </div>
       <div class="controls">
@@ -183,6 +184,7 @@
     </form>
 
     <div id="error" hidden></div>
+    <div id="did-you-mean" hidden style="margin: 0.75rem 0 0; font-size: 0.9rem;"></div>
     <div id="meta"></div>
     <section id="results"></section>
   </main>
@@ -199,8 +201,37 @@
     const submitBtn = document.getElementById("submit-btn");
     const statsEl = document.getElementById("stats");
     const metaEl = document.getElementById("meta");
+    const didYouMeanEl = document.getElementById("did-you-mean");
+    const datalistEl = document.getElementById("suggestions");
     const errorEl = document.getElementById("error");
     const resultsEl = document.getElementById("results");
+
+    let suggestTimer = null;
+    queryEl.addEventListener("input", () => {
+      clearTimeout(suggestTimer);
+      const q = queryEl.value.trim();
+      if (q.length < 2) {
+        datalistEl.textContent = "";
+        return;
+      }
+      suggestTimer = setTimeout(async () => {
+        try {
+          const res = await fetch(`/v1/suggest?q=${encodeURIComponent(q)}&limit=6`, {
+            headers: buildHeaders(),
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          datalistEl.textContent = "";
+          for (const item of data.suggestions || []) {
+            const opt = document.createElement("option");
+            opt.value = item.suggestion;
+            datalistEl.appendChild(opt);
+          }
+        } catch {
+          // Ignore transient autocomplete errors.
+        }
+      }, 180);
+    });
 
     modeEl.addEventListener("change", () => {
       budgetWrap.hidden = modeEl.value !== "passages";
@@ -269,6 +300,8 @@
       if (!query) return;
 
       errorEl.hidden = true;
+      didYouMeanEl.hidden = true;
+      didYouMeanEl.textContent = "";
       resultsEl.textContent = "";
       metaEl.textContent = "";
       submitBtn.disabled = true;
@@ -302,6 +335,21 @@
           ? ` · ~${data.total_approx_tokens} tokens`
           : (data.cached ? " · cached" : "");
         metaEl.textContent = `${items.length} ${isPassage ? "passages" : "results"} via ${data.provider} in ${elapsed} ms${extraMeta}`;
+        if (!isPassage && data.did_you_mean) {
+          didYouMeanEl.appendChild(document.createTextNode("Did you mean: "));
+          const link = document.createElement("a");
+          link.href = "#";
+          link.style.color = "var(--accent)";
+          link.textContent = data.did_you_mean;
+          link.addEventListener("click", (e) => {
+            e.preventDefault();
+            queryEl.value = data.did_you_mean;
+            form.requestSubmit();
+          });
+          didYouMeanEl.appendChild(link);
+          didYouMeanEl.appendChild(document.createTextNode("?"));
+          didYouMeanEl.hidden = false;
+        }
         if (!items.length) {
           const empty = document.createElement("div");
           empty.className = "empty";

@@ -40,7 +40,9 @@ class SQLiteFrontier:
                 status TEXT NOT NULL DEFAULT 'queued',
                 discovered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 next_recrawl_at TEXT NOT NULL DEFAULT '',
-                recrawl_interval_hours REAL NOT NULL DEFAULT 24.0
+                recrawl_interval_hours REAL NOT NULL DEFAULT 24.0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -105,6 +107,14 @@ class SQLiteFrontier:
             self.connection.execute(
                 "ALTER TABLE frontier ADD COLUMN recrawl_interval_hours REAL NOT NULL DEFAULT 24.0"
             )
+        if "attempts" not in frontier_cols:
+            self.connection.execute(
+                "ALTER TABLE frontier ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
+            )
+        if "last_error" not in frontier_cols:
+            self.connection.execute(
+                "ALTER TABLE frontier ADD COLUMN last_error TEXT NOT NULL DEFAULT ''"
+            )
 
     def enqueue(self, url: str, depth: int) -> bool:
         cursor = self.connection.execute(
@@ -152,8 +162,52 @@ class SQLiteFrontier:
         return chosen["url"], int(chosen["depth"])
 
     def mark(self, url: str, status: str) -> None:
-        self.connection.execute("UPDATE frontier SET status=? WHERE url=?", (status, url))
+        if status == "done":
+            self.connection.execute(
+                "UPDATE frontier SET status=?, last_error='' WHERE url=?",
+                (status, url),
+            )
+        else:
+            self.connection.execute("UPDATE frontier SET status=? WHERE url=?", (status, url))
         self.connection.commit()
+
+    def record_failure(self, url: str, error: str, *, max_attempts: int = 3) -> str:
+        """Increment retry count and move URL to dead-letter status once attempts are exhausted."""
+        row = self.connection.execute(
+            "SELECT attempts FROM frontier WHERE url=? LIMIT 1",
+            (url,),
+        ).fetchone()
+        attempts = (int(row["attempts"]) if row else 0) + 1
+        new_status = "dead" if attempts >= max(1, max_attempts) else "queued"
+        self.connection.execute(
+            "UPDATE frontier SET status=?, attempts=?, last_error=? WHERE url=?",
+            (new_status, attempts, str(error or "")[:500], url),
+        )
+        self.connection.commit()
+        return new_status
+
+    def dead_letters(self, limit: int = 50) -> list[dict]:
+        rows = self.connection.execute(
+            "SELECT url, depth, attempts, last_error, discovered_at FROM frontier WHERE status='dead' ORDER BY rowid DESC LIMIT ?",
+            (max(1, limit),),
+        ).fetchall()
+        return [
+            {
+                "url": str(row["url"]),
+                "depth": int(row["depth"]),
+                "attempts": int(row["attempts"]),
+                "last_error": str(row["last_error"] or ""),
+                "discovered_at": str(row["discovered_at"]),
+            }
+            for row in rows
+        ]
+
+    def requeue_dead_letters(self) -> int:
+        cursor = self.connection.execute(
+            "UPDATE frontier SET status='queued', attempts=0, last_error='' WHERE status='dead'"
+        )
+        self.connection.commit()
+        return cursor.rowcount
 
     def mark_upsert(self, url: str, depth: int, status: str) -> None:
         """Insert or update a frontier URL status (used for redirect targets)."""

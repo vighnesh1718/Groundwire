@@ -233,3 +233,59 @@ def test_crawler_sitemaps_markdown_authority_and_concurrency(tmp_path, monkeypat
         assert frontier.get_authority_scores()["https://b.test/hub"] == 1.0
     finally:
         frontier.close()
+
+
+def test_crawler_retries_transient_503_and_records_dead_letters(tmp_path, monkeypatch):
+    attempts = {"flaky": 0, "broken": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/robots.txt"):
+            return httpx.Response(404)
+        if url == "https://example.com/flaky":
+            attempts["flaky"] += 1
+            if attempts["flaky"] == 1:
+                return httpx.Response(503, headers={"retry-after": "0"})
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text=ARTICLE_HTML.format(
+                    title="Recovered Flaky Page",
+                    canonical="https://example.com/flaky",
+                    body="This page succeeded after a transient 503 retry with backoff.",
+                    links="",
+                ),
+            )
+        if url == "https://example.com/broken":
+            attempts["broken"] += 1
+            return httpx.Response(503, headers={"retry-after": "0"})
+        return httpx.Response(404)
+
+    _install_mock_http(monkeypatch, handler)
+
+    index = TantivyIndexStore(tmp_path / "index")
+    frontier = SQLiteFrontier(tmp_path / "crawl.sqlite3")
+    try:
+        crawler = Crawler(
+            index,
+            frontier,
+            CrawlConfig(
+                max_pages=5,
+                max_depth=0,
+                delay_seconds=0,
+                max_retries=1,
+                retry_backoff_seconds=0,
+            ),
+        )
+        summary = asyncio.run(crawler.crawl(["https://example.com/flaky", "https://example.com/broken"]))
+        assert attempts["flaky"] == 2
+        assert attempts["broken"] == 2
+        assert summary["indexed"] == 1
+        assert summary["dead_letters"] == 1
+        dead = frontier.dead_letters()
+        assert len(dead) == 1
+        assert dead[0]["url"] == "https://example.com/broken"
+        assert dead[0]["last_error"] == "http_503"
+        assert frontier.requeue_dead_letters() == 1
+    finally:
+        frontier.close()

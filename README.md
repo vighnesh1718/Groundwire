@@ -43,9 +43,13 @@ Tantivy is an indexing library, not a hosted search service. Groundwire owns the
 | Persistent Tantivy inverted index | Implemented |
 | URL-based document replacement and batched commits | Implemented |
 | BM25 retrieval with boosted title field and lenient query fallback | Implemented |
-| Groundwire ranking layer, query-aware snippets, and freshness routing | Implemented |
+| Groundwire ranking layer, query-aware snippets, typo fallback, and freshness routing | Implemented |
+| Query autocomplete suggestions (`GET /v1/suggest`) and "did you mean" hints | Implemented |
 | Zero-dependency language detection and `language` / `--lang` filtering | Implemented |
 | Built-in local web search UI (`GET /`) | Implemented |
+| Prometheus-format metrics endpoint (`GET /metrics`) | Implemented |
+| Crawler exponential backoff retries and dead-letter queue (`groundwire dead-letters`) | Implemented |
+| Tantivy index maintenance / compaction (`groundwire optimize`) | Implemented |
 | Passage-level retrieval with token-budget control (`/v1/search/passages`) | Implemented |
 | Built-in stdio MCP server (`groundwire mcp`) | Implemented |
 | Optional hybrid lexical + Ollama embedding search (RRF) | Implemented |
@@ -66,6 +70,8 @@ Major capabilities in Groundwire's core engine:
 - **Built-in local web search UI (`GET /`):** Zero-build HTML/CSS/JS search console served directly by FastAPI with Pages and Passages modes, language and token-budget controls, live index stats, and optional API-key support.
 - **Language detection & freshness-aware routing:** Zero-dependency script/stopword detector (`en`, `es`, `fr`, `de`, `pt`, `it`, `hi`, `ja`, `ko`, `zh`, `ru`, `ar`) with `language` / `--lang` filtering, plus automatic recency boosting when queries ask for `latest`, `recent`, `news`, `changelog`, or recent years.
 - **Curated eval dataset & CI regression test:** Ships `examples/eval_corpus.jsonl` and `examples/eval_queries.jsonl` tested automatically in CI (`MRR >= 0.85`, `NDCG@5 >= 0.85`) and runnable via `groundwire eval --corpus`.
+- **Typo tolerance & query suggestions:** Automatic fuzzy-term fallback when exact searches return no hits, `did_you_mean` spelling hints on `/v1/search`, autocomplete via `GET /v1/suggest` (`groundwire suggest`), and datalist/click-to-retry support in the web UI.
+- **Observability, retries & maintenance:** Prometheus text-format `GET /metrics`, transient `429`/`5xx`/timeout retries with exponential backoff and `Retry-After` support, SQLite dead-letter tracking (`groundwire dead-letters`, `--retry-dead`), and `groundwire optimize` to merge Tantivy segments and garbage-collect obsolete files.
 - **Passage-level retrieval (`/v1/search/passages`, `groundwire search --passages`):** Returns overlapping grounded chunks scored against the query with `max_chars`, `max_per_doc`, and approximate `token_budget` controls.
 - **Sitemap discovery (`--use-sitemaps`):** Reads `Sitemap:` directives from `robots.txt` (or `/sitemap.xml`), safely expands `<sitemapindex>` files while rejecting XML entities/DOCTYPEs, and filters to allowed hosts.
 - **Multi-format content extraction:** Indexes HTML (Trafilatura + BeautifulSoup), Markdown (preserving `#` headings and links), plain text, and optional PDFs (`pip install -e ".[pdf]"`).
@@ -247,6 +253,16 @@ groundwire eval path/to/eval.jsonl --k 10
 
 Reads JSONL queries (`{"query": "...", "relevant_urls": {"https://...": 3}}` or a list of URLs) and outputs `MRR` and `NDCG@k`. Pass `--corpus` to benchmark against a temporary index without touching `data/index`.
 
+### Suggestions, maintenance & dead letters
+
+~~~bash
+groundwire suggest "python asy" --limit 8
+groundwire optimize --index-path data/index
+groundwire dead-letters --state-path data/crawl.sqlite3
+~~~
+
+Pass `--max-retries N` (default `2`) and `--retry-dead` to `groundwire crawl` to tune transient-error retries and re-queue previously dead-lettered URLs.
+
 ### Stats
 
 ~~~bash
@@ -260,6 +276,14 @@ Displays indexed document counts, Tantivy segments, crawl-frontier state, link g
 ### `GET /`
 
 Serves Groundwire's built-in local web search UI (Pages & Passages modes, live index stats, language filter, token budget, and optional `X-API-Key` input).
+
+### `GET /v1/suggest`
+
+Returns autocomplete completions from indexed title and body terms (`?q=<prefix>&limit=8`).
+
+### `GET /metrics`
+
+Returns Prometheus exposition metrics (`groundwire_search_requests_total`, cache hits/misses, latency sum/count, rate-limit blocks, and `groundwire_indexed_documents`). Uses the same optional `X-API-Key` check and rate limit.
 
 ### `GET /health`
 
@@ -412,15 +436,16 @@ CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and sco
 - [x] Curated public search evaluation dataset and CI regression test
 - [x] Language detection and `--lang` / `language` filtering
 - [ ] Language-specific stemming/tokenization analyzers
-- [ ] Ranking experiments and query suggestions
+- [x] Ranking experiments and query suggestions (fuzzy fallback, `did_you_mean`, `/v1/suggest`)
 
 ### Phase 3 — Link graph and scale
 - [x] Link graph storage and PageRank authority signals in SQLite
 - [x] Concurrent host-interleaved async crawler (`--concurrency`)
 - [ ] Distributed crawl workers and partitioned frontier
 - [ ] Shared index strategy and replication
-- [ ] Queue backends and robust retry/dead-letter handling
-- [ ] Metrics, tracing, crawl dashboards, and index maintenance
+- [x] Queue retry/backoff and dead-letter handling (single-node SQLite)
+- [x] Metrics (`/metrics`) and index maintenance (`groundwire optimize`)
+- [ ] Distributed queue backends, tracing, and crawl dashboards
 
 ### Phase 4 — AI-native retrieval
 - [x] Optional hybrid lexical + Ollama semantic retrieval via Reciprocal Rank Fusion (RRF)

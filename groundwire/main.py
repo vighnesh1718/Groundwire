@@ -1,14 +1,16 @@
 import hmac
 import logging
+import time
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from groundwire import __version__
 from groundwire.cache import TTLCache
 from groundwire.config import settings
 from groundwire.local_search import LocalSearchProvider
+from groundwire.metrics import MetricsRegistry
 from groundwire.providers.brave import BraveProvider
 from groundwire.providers.demo import DemoProvider
 from groundwire.providers.exa import ExaProvider
@@ -21,6 +23,7 @@ from groundwire.schemas import (
     PassageSearchResponse,
     SearchRequest,
     SearchResponse,
+    SuggestResponse,
 )
 from groundwire.service import SearchService
 
@@ -72,6 +75,7 @@ def _enforce_access(http_request: Request, x_api_key: str | None) -> JSONRespons
     client_key = http_request.client.host if http_request.client else "unknown"
     allowed, retry_after = rate_limiter.allow(client_key)
     if not allowed:
+        metrics.inc("groundwire_rate_limit_blocks_total", help_text="Requests rejected by rate limiter")
         return JSONResponse(
             status_code=429,
             content={"detail": "Rate limit exceeded"},
@@ -87,6 +91,7 @@ app = FastAPI(
 )
 service = build_service()
 rate_limiter = SlidingWindowRateLimiter(settings.groundwire_rate_limit_per_minute)
+metrics = MetricsRegistry()
 
 
 _UI_HTML_PATH = Path(__file__).parent / "static" / "index.html"
@@ -118,6 +123,53 @@ async def index_stats(
     return service.provider.stats()
 
 
+@app.get("/metrics", response_class=PlainTextResponse)
+async def prometheus_metrics(
+    http_request: Request,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    blocked = _enforce_access(http_request, x_api_key)
+    if blocked is not None:
+        return blocked
+    if hasattr(service.provider, "document_count"):
+        metrics.set_gauge(
+            "groundwire_indexed_documents",
+            service.provider.document_count,
+            help_text="Number of indexed documents in the local Tantivy index",
+        )
+    return PlainTextResponse(
+        metrics.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
+@app.get("/v1/suggest", response_model=SuggestResponse)
+async def suggest(
+    http_request: Request,
+    q: str = Query(min_length=1, max_length=200),
+    limit: int = Query(default=8, ge=1, le=20),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    blocked = _enforce_access(http_request, x_api_key)
+    if blocked is not None:
+        metrics.inc("groundwire_search_requests_total", endpoint="suggest", status="blocked")
+        return blocked
+    if not hasattr(service.provider, "suggest"):
+        raise HTTPException(
+            status_code=409,
+            detail="The configured provider does not support query suggestions",
+        )
+    started = time.monotonic()
+    suggestions = service.provider.suggest(q, limit=limit)
+    metrics.inc("groundwire_search_requests_total", endpoint="suggest", status="ok")
+    metrics.observe_duration("groundwire_search_duration_seconds", time.monotonic() - started, endpoint="suggest")
+    return SuggestResponse(
+        query=q,
+        suggestions=suggestions,
+        provider=service.provider.name,
+    )
+
+
 @app.post("/v1/search", response_model=SearchResponse)
 async def search(
     request: SearchRequest,
@@ -126,7 +178,9 @@ async def search(
 ):
     blocked = _enforce_access(http_request, x_api_key)
     if blocked is not None:
+        metrics.inc("groundwire_search_requests_total", endpoint="search", status="blocked")
         return blocked
+    started = time.monotonic()
     try:
         results, cached = await service.search(
             request.query,
@@ -134,8 +188,15 @@ async def search(
             language=request.language,
         )
     except Exception as exc:
+        metrics.inc("groundwire_search_requests_total", endpoint="search", status="error")
         logger.error("Search engine %s failed (%s)", service.provider.name, type(exc).__name__)
         raise HTTPException(status_code=502, detail="Search operation failed") from None
+    metrics.inc("groundwire_search_requests_total", endpoint="search", status="ok")
+    metrics.inc("groundwire_search_cache_hits_total" if cached else "groundwire_search_cache_misses_total")
+    metrics.observe_duration("groundwire_search_duration_seconds", time.monotonic() - started, endpoint="search")
+    suggestion = None
+    if hasattr(service.provider, "did_you_mean"):
+        suggestion = service.provider.did_you_mean(request.query)
     citations = [
         Citation(
             id=f"[{result.rank}]",
@@ -152,6 +213,7 @@ async def search(
         citations=citations,
         provider=service.provider.name,
         cached=cached,
+        did_you_mean=suggestion,
     )
 
 
@@ -163,12 +225,14 @@ async def search_passages(
 ):
     blocked = _enforce_access(http_request, x_api_key)
     if blocked is not None:
+        metrics.inc("groundwire_search_requests_total", endpoint="passages", status="blocked")
         return blocked
     if not hasattr(service.provider, "search_passages"):
         raise HTTPException(
             status_code=409,
             detail="The configured provider does not support passage search",
         )
+    started = time.monotonic()
     try:
         passages = await service.provider.search_passages(
             request.query,
@@ -179,8 +243,11 @@ async def search_passages(
             language=request.language,
         )
     except Exception as exc:
+        metrics.inc("groundwire_search_requests_total", endpoint="passages", status="error")
         logger.error("Passage search %s failed (%s)", service.provider.name, type(exc).__name__)
         raise HTTPException(status_code=502, detail="Passage search operation failed") from None
+    metrics.inc("groundwire_search_requests_total", endpoint="passages", status="ok")
+    metrics.observe_duration("groundwire_search_duration_seconds", time.monotonic() - started, endpoint="passages")
 
     citations = [
         Citation(

@@ -37,6 +37,9 @@ class CrawlConfig:
     max_sitemaps: int = 10
     concurrency: int = 1
     update_authority: bool = True
+    max_retries: int = 2
+    retry_backoff_seconds: float = 0.5
+    retry_dead: bool = False
 
 
 @dataclass
@@ -48,6 +51,9 @@ class _DownloadResult:
     not_modified: bool = False
     etag: str = ""
     last_modified: str = ""
+    ok: bool = True
+    retryable: bool = False
+    error: str = ""
 
 
 class Crawler:
@@ -118,27 +124,38 @@ class Crawler:
                     await asyncio.sleep(remaining)
             self._host_last_request[host] = time.monotonic()
 
+    @staticmethod
+    def _parse_retry_after(header_value: str | None) -> float | None:
+        if not header_value:
+            return None
+        try:
+            seconds = float(header_value.strip())
+        except ValueError:
+            return None
+        if seconds < 0:
+            return None
+        return min(30.0, seconds)
+
     async def _download(
         self,
         client: httpx.AsyncClient,
         start_url: str,
         allowed_domains: set[str],
-    ) -> _DownloadResult | None:
+    ) -> _DownloadResult:
         current = start_url
         for _ in range(6):
             current = normalize_url(current) or ""
             if not current or not await is_public_http_url(current):
-                return None
+                return _DownloadResult(url=start_url, ok=False, error="disallowed_or_private_url")
 
             parts = urlsplit(current)
             host = parts.hostname or ""
             if not host_is_allowed(host, allowed_domains, self.config.include_subdomains):
-                return None
+                return _DownloadResult(url=current, ok=False, error="out_of_scope")
 
             permitted, robots_delay = await self._allowed_by_robots(client, current)
             if not permitted:
-                return None
-            await self._wait_for_host(host, robots_delay)
+                return _DownloadResult(url=current, ok=False, error="robots_disallowed")
 
             etag, last_modified = self.frontier.get_cache_validators(current)
             headers: dict[str, str] = {}
@@ -147,71 +164,104 @@ class Crawler:
             if last_modified:
                 headers["If-Modified-Since"] = last_modified
 
-            try:
-                async with client.stream(
-                    "GET",
-                    current,
-                    headers=headers,
-                    follow_redirects=False,
-                ) as response:
-                    if response.status_code in {301, 302, 303, 307, 308}:
-                        location = response.headers.get("location")
-                        if not location:
-                            return None
-                        current = urljoin(current, location)
-                        continue
-                    if response.status_code == 304:
+            redirect_target: str | None = None
+            last_error = ""
+            max_attempts = max(1, int(self.config.max_retries) + 1)
+            for attempt in range(max_attempts):
+                await self._wait_for_host(host, robots_delay)
+                try:
+                    async with client.stream(
+                        "GET",
+                        current,
+                        headers=headers,
+                        follow_redirects=False,
+                    ) as response:
+                        status = response.status_code
+                        if status in {301, 302, 303, 307, 308}:
+                            location = response.headers.get("location")
+                            if not location:
+                                return _DownloadResult(url=current, ok=False, error="redirect_missing_location")
+                            redirect_target = urljoin(current, location)
+                            break
+                        if status == 304:
+                            return _DownloadResult(
+                                url=current,
+                                not_modified=True,
+                                etag=response.headers.get("etag") or etag,
+                                last_modified=response.headers.get("last-modified") or last_modified,
+                            )
+                        if status in {429, 500, 502, 503, 504}:
+                            last_error = f"http_{status}"
+                            if attempt + 1 < max_attempts:
+                                retry_after = self._parse_retry_after(response.headers.get("retry-after"))
+                                backoff = retry_after if retry_after is not None else min(
+                                    30.0, self.config.retry_backoff_seconds * (2 ** attempt)
+                                )
+                                if backoff > 0:
+                                    await asyncio.sleep(backoff)
+                                continue
+                            return _DownloadResult(url=current, ok=False, retryable=True, error=last_error)
+                        if status != 200:
+                            return _DownloadResult(url=current, ok=False, error=f"http_{status}")
+
+                        content_type = response.headers.get("content-type", "")
+                        content_kind = classify_content_type(content_type, current)
+                        if content_kind is None:
+                            return _DownloadResult(url=current, ok=False, error="unsupported_content_type")
+                        content_length = response.headers.get("content-length")
+                        if content_length:
+                            try:
+                                if int(content_length) > self.config.max_bytes_per_page:
+                                    return _DownloadResult(url=current, ok=False, error="oversized_content_length")
+                            except ValueError:
+                                # Ignore malformed Content-Length headers; stream cap still applies.
+                                pass
+
+                        chunks = []
+                        total = 0
+                        async for chunk in response.aiter_bytes():
+                            total += len(chunk)
+                            if total > self.config.max_bytes_per_page:
+                                return _DownloadResult(url=current, ok=False, error="oversized_body")
+                            chunks.append(chunk)
+                        raw_bytes = b"".join(chunks)
+                        if content_kind == "pdf":
+                            return _DownloadResult(
+                                url=current,
+                                content_kind="pdf",
+                                raw_bytes=raw_bytes,
+                                etag=response.headers.get("etag") or "",
+                                last_modified=response.headers.get("last-modified") or "",
+                            )
+                        body = raw_bytes.decode(response.encoding or "utf-8", errors="replace")
                         return _DownloadResult(
                             url=current,
-                            not_modified=True,
-                            etag=response.headers.get("etag") or etag,
-                            last_modified=response.headers.get("last-modified") or last_modified,
-                        )
-                    if response.status_code != 200:
-                        return None
-
-                    content_type = response.headers.get("content-type", "")
-                    content_kind = classify_content_type(content_type, current)
-                    if content_kind is None:
-                        return None
-                    content_length = response.headers.get("content-length")
-                    if content_length:
-                        try:
-                            if int(content_length) > self.config.max_bytes_per_page:
-                                return None
-                        except ValueError:
-                            # Ignore malformed Content-Length headers; stream cap still applies.
-                            pass
-
-                    chunks = []
-                    total = 0
-                    async for chunk in response.aiter_bytes():
-                        total += len(chunk)
-                        if total > self.config.max_bytes_per_page:
-                            return None
-                        chunks.append(chunk)
-                    raw_bytes = b"".join(chunks)
-                    if content_kind == "pdf":
-                        return _DownloadResult(
-                            url=current,
-                            content_kind="pdf",
-                            raw_bytes=raw_bytes,
+                            content_kind=content_kind,
+                            html=body,
                             etag=response.headers.get("etag") or "",
                             last_modified=response.headers.get("last-modified") or "",
                         )
-                    body = raw_bytes.decode(response.encoding or "utf-8", errors="replace")
-                    return _DownloadResult(
-                        url=current,
-                        content_kind=content_kind,
-                        html=body,
-                        etag=response.headers.get("etag") or "",
-                        last_modified=response.headers.get("last-modified") or "",
-                    )
-            except (httpx.HTTPError, UnicodeError, ValueError):
-                return None
-        return None
+                except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                    last_error = type(exc).__name__
+                    if attempt + 1 < max_attempts:
+                        backoff = min(30.0, self.config.retry_backoff_seconds * (2 ** attempt))
+                        if backoff > 0:
+                            await asyncio.sleep(backoff)
+                        continue
+                    return _DownloadResult(url=current, ok=False, retryable=True, error=last_error)
+                except (httpx.HTTPError, UnicodeError, ValueError) as exc:
+                    return _DownloadResult(url=current, ok=False, error=type(exc).__name__)
+
+            if redirect_target is not None:
+                current = redirect_target
+                continue
+            return _DownloadResult(url=current, ok=False, retryable=True, error=last_error or "fetch_failed")
+
+        return _DownloadResult(url=current, ok=False, error="too_many_redirects")
 
     async def crawl(self, seeds: list[str]) -> dict:
+        if self.config.retry_dead:
+            self.frontier.requeue_dead_letters()
         if self.config.recrawl_due_only:
             self.frontier.requeue_completed(only_due=True)
         elif self.config.recrawl:
@@ -233,7 +283,7 @@ class Crawler:
         worker_count = max(1, min(int(self.config.concurrency), max(1, self.config.max_pages)))
         pending_docs: list[dict] = []
         recent_hosts: deque[str] = deque(maxlen=max(1, worker_count * 2))
-        fetched = indexed = duplicates = skipped = not_modified = sitemap_urls_enqueued = 0
+        fetched = indexed = duplicates = skipped = not_modified = dead_letters = sitemap_urls_enqueued = 0
         client_timeout = httpx.Timeout(self.config.request_timeout)
 
         def flush_pending() -> None:
@@ -242,7 +292,7 @@ class Crawler:
                 pending_docs.clear()
 
         async def worker(client: httpx.AsyncClient) -> None:
-            nonlocal fetched, indexed, duplicates, skipped, not_modified
+            nonlocal fetched, indexed, duplicates, skipped, not_modified, dead_letters
             while fetched < self.config.max_pages:
                 item = self.frontier.next_url_interleaved(list(recent_hosts))
                 if item is None:
@@ -256,9 +306,18 @@ class Crawler:
                     continue
 
                 downloaded = await self._download(client, url, allowed_domains)
-                if downloaded is None:
-                    self.frontier.mark(url, "skipped")
-                    skipped += 1
+                if not downloaded.ok:
+                    if downloaded.retryable:
+                        new_status = self.frontier.record_failure(
+                            url,
+                            downloaded.error,
+                            max_attempts=1,
+                        )
+                        if new_status == "dead":
+                            dead_letters += 1
+                    else:
+                        self.frontier.mark(url, "skipped")
+                        skipped += 1
                     continue
 
                 if downloaded.not_modified:
@@ -387,6 +446,7 @@ class Crawler:
             "duplicate_content": duplicates,
             "not_modified": not_modified,
             "failed_or_skipped": skipped,
+            "dead_letters": dead_letters,
             "sitemap_urls_enqueued": sitemap_urls_enqueued,
             "frontier": self.frontier.stats(),
             "index": self.index.stats(),

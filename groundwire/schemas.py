@@ -34,6 +34,18 @@ class SearchResponse(BaseModel):
     citations: list[Citation]
     provider: str
     cached: bool = False
+    did_you_mean: str | None = None
+
+
+class SuggestionItem(BaseModel):
+    suggestion: str
+    count: int = Field(ge=0)
+
+
+class SuggestResponse(BaseModel):
+    query: str
+    suggestions: list[SuggestionItem]
+    provider: str
 
 
 class PassageSearchRequest(BaseModel):
