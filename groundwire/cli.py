@@ -5,6 +5,8 @@ import asyncio
 import json
 import logging
 import sys
+import tempfile
+from pathlib import Path
 
 from groundwire.config import settings
 from groundwire.crawler.engine import CrawlConfig, Crawler
@@ -46,6 +48,7 @@ def _parser() -> argparse.ArgumentParser:
     search.add_argument("--passages", action="store_true", help="Return chunked passages for LLM grounding")
     search.add_argument("--max-chars", type=int, default=600)
     search.add_argument("--token-budget", type=int, default=None)
+    search.add_argument("--lang", default=None, help="Filter results by ISO language code (e.g. en, es)")
     search.add_argument("--index-path", default=settings.groundwire_index_path)
     search.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
     search.add_argument("--embed-db-path", default=settings.groundwire_embed_db_path)
@@ -62,6 +65,7 @@ def _parser() -> argparse.ArgumentParser:
 
     eval_cmd = commands.add_parser("eval", help="Evaluate ranking quality (MRR and NDCG@k) on a JSONL dataset")
     eval_cmd.add_argument("dataset", help="Path to JSONL evaluation file")
+    eval_cmd.add_argument("--corpus", default=None, help="Optional JSONL corpus indexed into a temporary Tantivy directory")
     eval_cmd.add_argument("--k", type=int, default=10)
     eval_cmd.add_argument("--index-path", default=settings.groundwire_index_path)
     eval_cmd.add_argument("--state-path", default=settings.groundwire_crawl_db_path)
@@ -158,10 +162,13 @@ def main() -> None:
                     limit=clamped_limit,
                     max_chars=max(120, args.max_chars),
                     token_budget=args.token_budget,
+                    language=args.lang,
                 )
             )
         else:
-            results = asyncio.run(provider.search(query_text, limit=clamped_limit))
+            results = asyncio.run(
+                provider.search(query_text, limit=clamped_limit, language=args.lang)
+            )
         print(json.dumps([item.model_dump(mode="json") for item in results], indent=2))
     elif args.command == "stats":
         provider = LocalSearchProvider(args.index_path, state_path=args.state_path)
@@ -178,12 +185,34 @@ def main() -> None:
         server.serve_stdio()
     elif args.command == "eval":
         cases = load_eval_cases(args.dataset)
-        provider = LocalSearchProvider(args.index_path, state_path=args.state_path)
-        report = evaluate_search(
-            lambda q, k: [str(item.url) for item in provider.index.search(q, limit=k, authority_scores=provider._load_authority_scores())],
-            cases,
-            k=max(1, args.k),
-        )
+        if args.corpus:
+            docs = [
+                json.loads(line)
+                for line in Path(args.corpus).read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            with tempfile.TemporaryDirectory() as tmpdir:
+                temp_store = TantivyIndexStore(Path(tmpdir) / "index")
+                temp_store.upsert_documents(docs, commit=True)
+                report = evaluate_search(
+                    lambda q, k: [str(item.url) for item in temp_store.search(q, limit=k)],
+                    cases,
+                    k=max(1, args.k),
+                )
+        else:
+            provider = LocalSearchProvider(args.index_path, state_path=args.state_path)
+            report = evaluate_search(
+                lambda q, k: [
+                    str(item.url)
+                    for item in provider.index.search(
+                        q,
+                        limit=k,
+                        authority_scores=provider._load_authority_scores(),
+                    )
+                ],
+                cases,
+                k=max(1, args.k),
+            )
         print(json.dumps(report, indent=2))
     elif args.command == "embed":
         print(json.dumps(asyncio.run(_run_embed(args)), indent=2))

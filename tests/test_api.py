@@ -108,3 +108,11 @@ def test_search_returns_502_when_provider_raises(monkeypatch):
     monkeypatch.setattr(main.service, "provider", FailingProvider())
     response = client.post("/v1/search", json={"query": "boom"})
     assert response.status_code == 502
+
+
+def test_search_ui_served_at_root():
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "Groundwire" in response.text
+    assert "/v1/search/passages" in response.text

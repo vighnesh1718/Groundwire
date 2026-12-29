@@ -29,5 +29,8 @@ groundwire = "groundwire.cli:main"
 [tool.setuptools.packages.find]
 include = ["groundwire*"]
 
+[tool.setuptools.package-data]
+groundwire = ["static/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

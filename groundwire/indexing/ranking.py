@@ -4,6 +4,7 @@ import math
 import re
 from datetime import datetime, timezone
 
+from groundwire.indexing.language import detect_language, query_wants_freshness
 from groundwire.providers.dates import parse_published_date
 
 
@@ -103,22 +104,44 @@ def rank_candidates(
     limit: int = 10,
     *,
     authority_scores: dict[str, float] | None = None,
+    language: str | None = None,
 ) -> list[dict]:
-    """Blend BM25 with transparent title, freshness, content-quality, and authority signals."""
+    """Blend BM25 with title, freshness-routed recency, content-quality, and authority signals."""
     if not candidates:
         return []
 
     normalized_query = " ".join(query.casefold().split())
     query_tokens = set(_tokens(normalized_query))
-    max_bm25 = max((max(0.0, float(item.get("bm25_score", 0.0))) for item in candidates), default=0.0)
+    lang_filter = (language or "").strip().casefold() or None
+    wants_freshness = query_wants_freshness(normalized_query)
+
+    filtered_candidates = []
+    for raw_item in candidates:
+        doc_lang = str(raw_item.get("language") or "").strip().casefold() or detect_language(
+            raw_item.get("text", "")
+        )
+        if lang_filter and doc_lang != lang_filter:
+            continue
+        filtered_candidates.append((raw_item, doc_lang))
+
+    if not filtered_candidates:
+        return []
+
+    max_bm25 = max(
+        (max(0.0, float(raw_item.get("bm25_score", 0.0))) for raw_item, _ in filtered_candidates),
+        default=0.0,
+    )
     use_authority = bool(
         authority_scores
-        and any(float(authority_scores.get(item.get("url", ""), 0.0)) > 0.0 for item in candidates)
+        and any(
+            float(authority_scores.get(raw_item.get("url", ""), 0.0)) > 0.0
+            for raw_item, _ in filtered_candidates
+        )
     )
     now = datetime.now(timezone.utc)
     ranked = []
 
-    for raw_item in candidates:
+    for raw_item, doc_lang in filtered_candidates:
         item = dict(raw_item)
         title = item.get("title", "")
         body = item.get("text", "")
@@ -141,7 +164,16 @@ def rank_candidates(
 
         content_quality = min(len(body) / 1600.0, 1.0)
         authority = min(1.0, max(0.0, float((authority_scores or {}).get(item.get("url", ""), 0.0))))
-        if use_authority:
+        if use_authority and wants_freshness:
+            score = (
+                0.54 * lexical
+                + 0.13 * title_coverage
+                + 0.04 * phrase
+                + 0.16 * freshness
+                + 0.03 * content_quality
+                + 0.10 * authority
+            )
+        elif use_authority:
             score = (
                 0.64 * lexical
                 + 0.14 * title_coverage
@@ -149,6 +181,14 @@ def rank_candidates(
                 + 0.04 * freshness
                 + 0.03 * content_quality
                 + 0.10 * authority
+            )
+        elif wants_freshness:
+            score = (
+                0.59 * lexical
+                + 0.15 * title_coverage
+                + 0.05 * phrase
+                + 0.18 * freshness
+                + 0.03 * content_quality
             )
         else:
             score = (
@@ -159,6 +199,7 @@ def rank_candidates(
                 + 0.04 * content_quality
             )
 
+        item["language"] = doc_lang
         item["snippet"] = build_snippet(query, body, item.get("description") or "")
         item["score"] = round(score, 6)
         item["ranking_signals"] = {
@@ -166,6 +207,7 @@ def rank_candidates(
             "title_coverage": round(title_coverage, 4),
             "title_phrase": phrase,
             "freshness": round(freshness, 4),
+            "freshness_boosted": wants_freshness,
             "content_quality": round(content_quality, 4),
             "authority": round(authority, 4),
         }

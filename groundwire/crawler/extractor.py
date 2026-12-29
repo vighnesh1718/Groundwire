@@ -12,6 +12,8 @@ from urllib.parse import urljoin, urlsplit
 import trafilatura
 from bs4 import BeautifulSoup
 
+from groundwire.indexing.language import detect_language
+
 logger = logging.getLogger("groundwire.extractor")
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
 _MARKDOWN_HEADING_RE = re.compile(r"^#\s+(.+)$", flags=re.MULTILINE)
@@ -69,6 +71,7 @@ def _build_document(
         "domain": (urlsplit(url).hostname or "").lower(),
         "published_at": published_at,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "language": detect_language(text),
         "content_hash": content_hash,
         "links": links or [],
     }

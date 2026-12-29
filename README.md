@@ -43,13 +43,15 @@ Tantivy is an indexing library, not a hosted search service. Groundwire owns the
 | Persistent Tantivy inverted index | Implemented |
 | URL-based document replacement and batched commits | Implemented |
 | BM25 retrieval with boosted title field and lenient query fallback | Implemented |
-| Groundwire ranking layer and query-aware snippets | Implemented |
+| Groundwire ranking layer, query-aware snippets, and freshness routing | Implemented |
+| Zero-dependency language detection and `language` / `--lang` filtering | Implemented |
+| Built-in local web search UI (`GET /`) | Implemented |
 | Passage-level retrieval with token-budget control (`/v1/search/passages`) | Implemented |
 | Built-in stdio MCP server (`groundwire mcp`) | Implemented |
 | Optional hybrid lexical + Ollama embedding search (RRF) | Implemented |
 | Conditional recrawling (`ETag` / `Last-Modified` / HTTP 304) and adaptive scheduling | Implemented |
 | Canonical URL extraction and redirect frontier consolidation | Implemented |
-| Evaluation metrics and benchmark CLI (`groundwire eval`) | Implemented |
+| Curated evaluation dataset, benchmark CLI (`groundwire eval`), and CI regression test | Implemented |
 | CLI for crawl, recrawl, search, passages, embed, eval, mcp, and stats | Implemented |
 | FastAPI search, passage, and index stats endpoints (auth + rate limiting) | Implemented |
 | Distributed crawling, distributed index sharding, learned-to-rank | Roadmap |
@@ -61,6 +63,9 @@ This is an early search-engine implementation. It does not yet crawl the entire 
 Major capabilities in Groundwire's core engine:
 
 - **Built-in MCP server (`groundwire mcp`):** Zero-dependency stdio JSON-RPC server exposing `groundwire_search`, `groundwire_search_passages`, and `groundwire_stats` directly to AI agents and local LLM workflows.
+- **Built-in local web search UI (`GET /`):** Zero-build HTML/CSS/JS search console served directly by FastAPI with Pages and Passages modes, language and token-budget controls, live index stats, and optional API-key support.
+- **Language detection & freshness-aware routing:** Zero-dependency script/stopword detector (`en`, `es`, `fr`, `de`, `pt`, `it`, `hi`, `ja`, `ko`, `zh`, `ru`, `ar`) with `language` / `--lang` filtering, plus automatic recency boosting when queries ask for `latest`, `recent`, `news`, `changelog`, or recent years.
+- **Curated eval dataset & CI regression test:** Ships `examples/eval_corpus.jsonl` and `examples/eval_queries.jsonl` tested automatically in CI (`MRR >= 0.85`, `NDCG@5 >= 0.85`) and runnable via `groundwire eval --corpus`.
 - **Passage-level retrieval (`/v1/search/passages`, `groundwire search --passages`):** Returns overlapping grounded chunks scored against the query with `max_chars`, `max_per_doc`, and approximate `token_budget` controls.
 - **Sitemap discovery (`--use-sitemaps`):** Reads `Sitemap:` directives from `robots.txt` (or `/sitemap.xml`), safely expands `<sitemapindex>` files while rejecting XML entities/DOCTYPEs, and filters to allowed hosts.
 - **Multi-format content extraction:** Indexes HTML (Trafilatura + BeautifulSoup), Markdown (preserving `#` headings and links), plain text, and optional PDFs (`pip install -e ".[pdf]"`).
@@ -212,7 +217,7 @@ The crawl frontier is persistent. Pass `--recrawl` or `--recrawl-due` to re-chec
 
 ~~~bash
 groundwire search "your search terms" --limit 10
-groundwire search "your search terms" --passages --max-chars 600 --token-budget 1200
+groundwire search "your search terms" --lang en --passages --max-chars 600 --token-budget 1200
 ~~~
 
 Searches the local Tantivy index (and optionally fuses Ollama embeddings when `--embed-model` or `GROUNDWIRE_EMBED_MODEL` is set) and prints JSON with rank, URL, title, snippet/passage, source, and score.
@@ -236,10 +241,11 @@ Computes float32 embeddings for new or updated documents using Ollama's local `/
 ### Evaluation
 
 ~~~bash
+groundwire eval examples/eval_queries.jsonl --corpus examples/eval_corpus.jsonl --k 5
 groundwire eval path/to/eval.jsonl --k 10
 ~~~
 
-Reads JSONL queries (`{"query": "...", "relevant_urls": {"https://...": 3}}` or a list of URLs) and outputs `MRR` and `NDCG@k`.
+Reads JSONL queries (`{"query": "...", "relevant_urls": {"https://...": 3}}` or a list of URLs) and outputs `MRR` and `NDCG@k`. Pass `--corpus` to benchmark against a temporary index without touching `data/index`.
 
 ### Stats
 
@@ -250,6 +256,10 @@ groundwire stats
 Displays indexed document counts, Tantivy segments, crawl-frontier state, link graph edges, and authority URL counts.
 
 ## Search API
+
+### `GET /`
+
+Serves Groundwire's built-in local web search UI (Pages & Passages modes, live index stats, language filter, token budget, and optional `X-API-Key` input).
 
 ### `GET /health`
 
@@ -399,8 +409,9 @@ CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and sco
 - [x] Sitemap discovery (`--use-sitemaps`)
 - [x] Evaluation metric helpers and benchmark CLI (`groundwire eval`)
 - [x] Markdown, plain text, and optional PDF (`groundwire-search[pdf]`) extraction
-- [ ] Curated public search evaluation dataset
-- [ ] Better language detection and language-specific analysis
+- [x] Curated public search evaluation dataset and CI regression test
+- [x] Language detection and `--lang` / `language` filtering
+- [ ] Language-specific stemming/tokenization analyzers
 - [ ] Ranking experiments and query suggestions
 
 ### Phase 3 — Link graph and scale
@@ -416,7 +427,7 @@ CI tests Python 3.10, 3.11, and 3.12. Unit tests cover URL normalization and sco
 - [x] Passage-level retrieval with token-budget control (`/v1/search/passages`)
 - [x] Built-in stdio MCP server (`groundwire mcp`)
 - [x] Ollama tool integration for the local search engine (`examples/ollama_tool_search.py`)
-- [ ] Freshness-aware query routing
+- [x] Freshness-aware query routing
 - [ ] Cross-encoder reranking and optional HNSW/vector index backend
 
 ## Contributing

@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, HttpUrl
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
     limit: int = Field(default=5, ge=1, le=20)
+    language: str | None = Field(default=None, max_length=16)
 
 
 class SearchResult(BaseModel):
@@ -16,6 +17,7 @@ class SearchResult(BaseModel):
     rank: int = Field(ge=1)
     published_at: datetime | None = None
     score: float | None = None
+    language: str | None = None
 
 
 class Citation(BaseModel):
@@ -40,6 +42,7 @@ class PassageSearchRequest(BaseModel):
     max_chars: int = Field(default=600, ge=120, le=2000)
     max_per_doc: int = Field(default=2, ge=1, le=5)
     token_budget: int | None = Field(default=None, ge=50, le=32000)
+    language: str | None = Field(default=None, max_length=16)
 
 
 class PassageResult(BaseModel):
@@ -51,6 +54,7 @@ class PassageResult(BaseModel):
     published_at: datetime | None = None
     score: float | None = None
     approx_tokens: int = Field(ge=1)
+    language: str | None = None
 
 
 class PassageSearchResponse(BaseModel):

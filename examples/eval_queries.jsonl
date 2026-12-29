@@ -1,0 +1,11 @@
+# Curated Groundwire benchmark queries (paired with examples/eval_corpus.jsonl)
+{"query": "Tantivy BM25 inverted index", "relevant_urls": {"https://example.org/docs/tantivy-bm25": 3, "https://example.org/docs/groundwire-overview": 1}}
+{"query": "PageRank link graph authority", "relevant_urls": {"https://example.org/docs/pagerank-authority": 3}}
+{"query": "stdio MCP server AI agents", "relevant_urls": {"https://example.org/docs/mcp-server": 3}}
+{"query": "passage retrieval token budget Ollama", "relevant_urls": {"https://example.org/docs/passages-llm": 3}}
+{"query": "hybrid Reciprocal Rank Fusion embeddings", "relevant_urls": {"https://example.org/docs/hybrid-rrf": 3}}
+{"query": "conditional recrawling ETag HTTP 304", "relevant_urls": {"https://example.org/docs/http-recrawl": 3}}
+{"query": "robots.txt sitemap XML DOCTYPE", "relevant_urls": {"https://example.org/docs/sitemap-discovery": 3}}
+{"query": "Python asyncio task groups", "relevant_urls": {"https://example.org/docs/python-asyncio": 3}}
+{"query": "C++ indexing", "relevant_urls": {"https://example.org/docs/cpp-guide": 3}}
+{"query": "latest Groundwire release notes changelog", "relevant_urls": {"https://example.org/docs/release-2026": 3, "https://example.org/docs/release-2023": 1}}

@@ -1,8 +1,9 @@
 import hmac
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from groundwire import __version__
 from groundwire.cache import TTLCache
@@ -88,6 +89,14 @@ service = build_service()
 rate_limiter = SlidingWindowRateLimiter(settings.groundwire_rate_limit_per_minute)
 
 
+_UI_HTML_PATH = Path(__file__).parent / "static" / "index.html"
+
+
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+async def search_ui():
+    return HTMLResponse(_UI_HTML_PATH.read_text(encoding="utf-8"))
+
+
 @app.get("/health")
 async def health():
     response = {"status": "ok", "provider": service.provider.name}
@@ -119,7 +128,11 @@ async def search(
     if blocked is not None:
         return blocked
     try:
-        results, cached = await service.search(request.query, request.limit)
+        results, cached = await service.search(
+            request.query,
+            request.limit,
+            language=request.language,
+        )
     except Exception as exc:
         logger.error("Search engine %s failed (%s)", service.provider.name, type(exc).__name__)
         raise HTTPException(status_code=502, detail="Search operation failed") from None
@@ -163,6 +176,7 @@ async def search_passages(
             max_chars=request.max_chars,
             max_per_doc=request.max_per_doc,
             token_budget=request.token_budget,
+            language=request.language,
         )
     except Exception as exc:
         logger.error("Passage search %s failed (%s)", service.provider.name, type(exc).__name__)

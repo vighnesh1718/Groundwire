@@ -5,6 +5,7 @@ from pathlib import Path
 
 from groundwire.crawler.frontier import SQLiteFrontier
 from groundwire.indexing.hybrid import EmbeddingStore, OllamaEmbedder, reciprocal_rank_fusion
+from groundwire.indexing.language import detect_language
 from groundwire.indexing.ranking import build_snippet
 from groundwire.indexing.store import TantivyIndexStore
 from groundwire.providers.dates import parse_published_date
@@ -82,12 +83,14 @@ class LocalSearchProvider:
         finally:
             store.close()
 
-    async def search(self, query: str, limit: int):
+    async def search(self, query: str, limit: int, *, language: str | None = None):
         authority = self._load_authority_scores()
+        lang_filter = (language or "").strip().casefold() or None
         lexical_results = self.index.search(
             query,
             limit=max(limit * 2, limit),
             authority_scores=authority,
+            language=lang_filter,
         )
         semantic_urls = await self._semantic_urls(query, limit=max(limit * 2, limit))
         if not semantic_urls:
@@ -95,7 +98,7 @@ class LocalSearchProvider:
 
         lexical_by_url = {str(item.url): item for item in lexical_results}
         fused = reciprocal_rank_fusion([list(lexical_by_url.keys()), semantic_urls])
-        top_urls = [url for url, _ in fused[:limit]]
+        top_urls = [url for url, _ in fused[: max(limit * 2, limit)]]
         missing_urls = [url for url in top_urls if url not in lexical_by_url]
         fetched_docs = self.index.get_documents_by_urls(missing_urls) if missing_urls else {}
 
@@ -110,6 +113,9 @@ class LocalSearchProvider:
                 merged.append(item.model_copy(update={"rank": len(merged) + 1, "score": normalized_score}))
             elif url in fetched_docs:
                 doc = fetched_docs[url]
+                doc_lang = detect_language(doc["text"])
+                if lang_filter and doc_lang != lang_filter:
+                    continue
                 merged.append(SearchResult(
                     title=doc["title"],
                     url=doc["url"],
@@ -118,6 +124,7 @@ class LocalSearchProvider:
                     rank=len(merged) + 1,
                     published_at=parse_published_date(doc.get("published_at")),
                     score=normalized_score,
+                    language=doc_lang,
                 ))
         return merged
 
@@ -129,6 +136,7 @@ class LocalSearchProvider:
         max_chars: int = 600,
         max_per_doc: int = 2,
         token_budget: int | None = None,
+        language: str | None = None,
     ):
         return self.index.search_passages(
             query,
@@ -137,6 +145,7 @@ class LocalSearchProvider:
             max_per_doc=max_per_doc,
             token_budget=token_budget,
             authority_scores=self._load_authority_scores(),
+            language=language,
         )
 
     @property

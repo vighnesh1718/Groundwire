@@ -122,6 +122,7 @@ class TantivyIndexStore:
         limit: int,
         *,
         authority_scores: dict[str, float] | None = None,
+        language: str | None = None,
     ) -> tuple[str, list[dict]]:
         clean_query = " ".join(query.split())
         if not clean_query:
@@ -132,7 +133,8 @@ class TantivyIndexStore:
             return clean_query, []
 
         searcher = self.index.searcher()
-        response = searcher.search(parsed, limit=max(limit * 5, limit))
+        pool = max(limit * 8, 40) if language else max(limit * 5, limit)
+        response = searcher.search(parsed, limit=pool)
         candidates = []
 
         for bm25_score, address in response.hits:
@@ -157,6 +159,7 @@ class TantivyIndexStore:
             candidates,
             limit=limit,
             authority_scores=authority_scores,
+            language=language,
         )
 
     def get_documents_by_urls(self, urls: Iterable[str]) -> dict[str, dict]:
@@ -221,11 +224,13 @@ class TantivyIndexStore:
         limit: int = 10,
         *,
         authority_scores: dict[str, float] | None = None,
+        language: str | None = None,
     ) -> list[SearchResult]:
         _, ranked = self._retrieve_ranked_candidates(
             query,
             limit,
             authority_scores=authority_scores,
+            language=language,
         )
         return [
             SearchResult(
@@ -236,6 +241,7 @@ class TantivyIndexStore:
                 rank=rank,
                 published_at=parse_published_date(item["published_at"]),
                 score=item["score"],
+                language=item.get("language") or None,
             )
             for rank, item in enumerate(ranked, start=1)
         ]
@@ -249,11 +255,13 @@ class TantivyIndexStore:
         max_per_doc: int = 2,
         token_budget: int | None = None,
         authority_scores: dict[str, float] | None = None,
+        language: str | None = None,
     ) -> list[PassageResult]:
         clean_query, ranked = self._retrieve_ranked_candidates(
             query,
             max(limit * 2, 10),
             authority_scores=authority_scores,
+            language=language,
         )
         if not ranked:
             return []
@@ -265,6 +273,7 @@ class TantivyIndexStore:
             max_per_doc=max_per_doc,
             token_budget=token_budget,
         )
+        lang_by_url = {item["url"]: item.get("language") or None for item in ranked}
         return [
             PassageResult(
                 title=item["title"],
@@ -275,6 +284,7 @@ class TantivyIndexStore:
                 published_at=parse_published_date(item["published_at"]),
                 score=item["score"],
                 approx_tokens=item["approx_tokens"],
+                language=lang_by_url.get(item["url"]),
             )
             for rank, item in enumerate(passages, start=1)
         ]
